@@ -8,7 +8,7 @@ import { getProducts, primeProductsCache } from "./ProductCache.js?v=3";
 import { queryToken } from "./ProductIndex.js";
 import { recordSaleTally, dayKey } from "./SalesDaily.js?v=20261029b";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import * as SB from "./SupabaseStore.js?v=20261116b";
+import * as SB from "./SupabaseStore.js?v=20261130a";
 import {
   candidatesForProduct, findCandidateByBarcode, searchProducts,
   addToCart, addUnitToCart, addPricedToCart, setLinePrices, setUnitLinePrice, stockQty, setLineQty, setLineMode, removeLine,
@@ -1799,7 +1799,7 @@ async function confirmRefundSupabase() {
     const label = (l) => (l.variantName ? `${l.productName} — ${l.variantName}` : l.productName);
     const toReturn = outcome.lines.filter((l) => !outcome.skipped.includes(label(l)));
     if (toReturn.length) {
-      try { await SB.restock(toReturn); }
+      try { await SB.restock(toReturn, refundSale && refundSale.branch); }
       catch (error) {
         console.error("Couldn't return the stock:", error);
         stockWarning = " The stock could NOT be added back automatically — please add it back in Inventory.";
@@ -1971,7 +1971,7 @@ async function confirmRefund() {
     const label = (l) => (l.variantName ? `${l.productName} — ${l.variantName}` : l.productName);
     const toReturn = outcome.lines.filter((l) => !outcome.skipped.includes(label(l)));
     if (toReturn.length) {
-      try { await SB.restock(toReturn); }
+      try { await SB.restock(toReturn, refundSale && refundSale.branch); }
       catch (error) {
         console.error("Couldn't return the stock:", error);
         stockWarning = " The stock could NOT be added back automatically — please add it back in Inventory.";

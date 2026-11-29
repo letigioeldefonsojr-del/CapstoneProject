@@ -13,7 +13,7 @@ import { buildSearchFields, needsIndexUpdate } from "./ProductIndex.js";
 import { recordSaleTally } from "./SalesDaily.js?v=20261029b";
 import { sendPromotionPushes } from "./PromotionPush.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import * as SB from "./SupabaseStore.js?v=20261106a";
+import * as SB from "./SupabaseStore.js?v=20261130a";
 
 const PRODUCTS_COLLECTION     = "products";
 const PRODUCT_NAME_FIELD      = "name";

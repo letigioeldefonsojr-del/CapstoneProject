@@ -41,7 +41,7 @@ service cloud.firestore {
       // never add, change or remove them on their own record.
       allow create: if isSignedIn() && (isAdmin() ||
         (request.auth.uid == userId &&
-         !request.resource.data.keys().hasAny(['suspendedUntil', 'suspensionReason'])));
+         !request.resource.data.keys().hasAny(['suspendedUntil', 'suspensionReason', 'branchId'])));
       allow update: if isSignedIn() && (isAdmin() ||
         (request.auth.uid == userId &&
          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['suspendedUntil', 'suspensionReason'])));
@@ -78,7 +78,7 @@ service cloud.firestore {
         ((request.auth.uid == employeeId &&
           request.resource.data.get('approved', true) == resource.data.get('approved', true) &&
           request.resource.data.get('isDriver', false) == resource.data.get('isDriver', false) &&
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['suspendedUntil', 'suspensionReason'])) ||
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['suspendedUntil', 'suspensionReason', 'branchId'])) ||
          isAdmin());
       allow delete: if isSignedIn() && (request.auth.uid == employeeId || isAdmin());
     }
@@ -131,12 +131,18 @@ service cloud.firestore {
           request.resource.data.get('rejectReason', '').size() <= 200 &&
           resource.data.status == 'pending' &&
           request.resource.data.status in ['approved', 'rejected']) ||
-         // Store pickup (admin only): approved -> ready for pickup, then
-         // ready for pickup -> picked up (stored as 'delivered' so every
-         // report counts it). Never touches delivery orders.
+         // Confirmed -> Preparing (admin, delivery or pickup).
+         (isAdmin() &&
+          resource.data.status == 'approved' &&
+          request.resource.data.status == 'preparing' &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['status', 'preparingAt'])) ||
+         // Store pickup (admin only): preparing (or confirmed) -> ready for
+         // pickup, then ready for pickup -> picked up (stored as 'delivered'
+         // so every report counts it). Never touches delivery orders.
          (isAdmin() &&
           resource.data.get('fulfillmentType', 'delivery') == 'pickup' &&
-          ((resource.data.status == 'approved' &&
+          ((resource.data.status in ['approved', 'preparing'] &&
             request.resource.data.status == 'ready_for_pickup' &&
             request.resource.data.diff(resource.data).affectedKeys()
               .hasOnly(['status', 'readyForPickupAt'])) ||
@@ -165,13 +171,34 @@ service cloud.firestore {
           request.resource.data.get('driverUid', request.auth.uid) == request.auth.uid &&
           request.resource.data.get('driverEmail', request.auth.token.email) == request.auth.token.email &&
           request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) &&
-          ((request.resource.data.status in ['on_the_way', 'undelivered'] &&
-            resource.data.status in ['approved', 'on_the_way']) ||
-           (request.resource.data.status == 'delivered' &&
-            resource.data.status == 'on_the_way'))));
+          // One rider per delivery. Claiming (-> on_the_way) only works while
+          // nobody holds it, and the claimer must put their own uid on it.
+          // Finishing (delivered / undelivered) only by the rider who holds it.
+          // Firestore checks this against the stored document at write time,
+          // so two riders tapping together cannot both win.
+          ((request.resource.data.status == 'on_the_way' &&
+            resource.data.status in ['approved', 'preparing'] &&
+            resource.data.get('fulfillmentType', 'delivery') != 'pickup' &&
+            resource.data.get('driverUid', '') == '' &&
+            request.resource.data.get('driverUid', '') == request.auth.uid) ||
+           (request.resource.data.status in ['delivered', 'undelivered'] &&
+            resource.data.status == 'on_the_way' &&
+            resource.data.get('driverUid', request.auth.uid) == request.auth.uid &&
+            request.resource.data.get('driverUid', request.auth.uid) == request.auth.uid))));
       allow delete: if isAdmin() ||
         (isSignedIn() && resource.data.userId == request.auth.uid &&
          resource.data.status == 'cancelled');
+    }
+    // Audit trail for order and account changes. Append-only: staff can add an
+    // entry as themselves, only admins can read, nobody can edit or delete one.
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() && (isAdmin() || isEmployee() || isDriver()) &&
+        request.resource.data.actorUid == request.auth.uid &&
+        request.resource.data.at == request.time &&
+        request.resource.data.action is string &&
+        request.resource.data.action.size() < 80;
+      allow update, delete: if false;
     }
     // Employee notifications: employees AND admins can read (both roles
     // see this feed in the app now); any signed-in user can create one

@@ -9,6 +9,9 @@ import {
   collection, onSnapshot, doc, setDoc, getDoc, getDocs, getCountFromServer, query, where, limit, orderBy, updateDoc, deleteDoc, deleteField, Timestamp, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { confirmDialog } from "./ConfirmDialog.js";
+import { logAudit, setAuditActorName } from "./Audit.js?v=20261130a";
+import { setStaffBranch } from "./SupabaseStore.js?v=20261130a";
+import { BRANCHES, MAIN_BRANCH } from "./Branch.js?v=20261130a";
 import { listLocks, unlockAccount } from "./LoginAttempts.js?v=20261030d";
 import { guardCall } from "./LoginGuard.js?v=20261030d";
 import { generateUniqueUsername, isUsernameTaken } from "./UsernameGenerator.js?v=20261030d";
@@ -30,6 +33,7 @@ document.addEventListener("sidebar:ready", (event) => {
     return;
   }
   currentAdminUid = event.detail.user.uid;
+  setAuditActorName(event.detail.user.displayName || event.detail.user.email || "");
   loadAccounts();
 });
 
@@ -87,7 +91,8 @@ function loadAccounts() {
         approved: d.data().approved, // false = waiting for an admin to approve
         rejected: d.data().rejected === true, // an admin declined the sign-up
         rejectionReason: d.data().rejectionReason || "",
-        isDriver: d.data().isDriver === true // set by an admin only; drivers see only Orders
+        isDriver: d.data().isDriver === true, // set by an admin only; drivers see only Orders
+        branchId: d.data().branchId || "" // which branch's stock this employee works in (admin sets it)
       }));
       employeeLoaded = true;
       mergeAndRender();
@@ -326,6 +331,10 @@ function buildAccountRow(account) {
     <td><div class="accounts-table__actions"></div></td>
   `;
 
+  if (account.role === "employee" && !account.isDriver && account.approved !== false) {
+    row.children[3].appendChild(buildBranchPicker(account));
+  }
+
   const statusCell = row.children[4];
   if (pendingApproval) {
     const badge = document.createElement("span");
@@ -426,6 +435,49 @@ async function checkAndApplyLockStatus(account, statusCell, actionsCell) {
   }
 }
 
+// Which branch's stock an employee works in. Saved on the employee's record, and copied to the server so the
+// stock functions are locked to it (an employee cannot pick a different branch themselves).
+function buildBranchPicker(account) {
+  const wrap = document.createElement("div");
+  wrap.className = "account-branch";
+  const select = document.createElement("select");
+  select.className = "account-branch__select";
+  select.setAttribute("aria-label", `Branch for ${account.name || "this employee"}`);
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "No branch (uses main)";
+  select.appendChild(none);
+  BRANCHES.forEach((b) => {
+    const o = document.createElement("option");
+    o.value = b.id;
+    o.textContent = b.short + (b.id === MAIN_BRANCH ? " (main)" : "");
+    select.appendChild(o);
+  });
+  select.value = account.branchId || "";
+  select.addEventListener("change", async () => {
+    const next = select.value;
+    const before = account.branchId || "";
+    select.disabled = true;
+    try {
+      await updateDoc(doc(db, "employees", account.id), next ? { branchId: next } : { branchId: deleteField() });
+      let synced = true;
+      try { await setStaffBranch(account.id, next || null, account.name || null); } catch (e) { synced = false; console.error("Couldn't copy the branch to the stock server:", e); }
+      account.branchId = next;
+      logAudit({ action: "account.branch_assigned", targetType: "account", target: account.id, from: before || null, to: next || null, branch: next || null,
+        summary: `${account.name || account.email || "Employee"} assigned to ${next ? next : "no branch (main)"}` });
+      if (!synced) await confirmDialog("The branch was saved, but the stock server could not be updated right now. It will pick it up within 10 minutes.", { title: "Saved", confirmLabel: "OK" });
+    } catch (error) {
+      console.error("Couldn't assign the branch:", error);
+      select.value = before;
+      await confirmDialog("Couldn't save the branch. Please try again.", { title: "Not saved", confirmLabel: "OK" });
+    } finally { select.disabled = false; }
+  });
+  wrap.appendChild(select);
+  return wrap;
+}
+
+const accountSummary = (a) => a.name || a.email || a.id;
+
 async function handleApprove(account, btn, asDriver = false) {
   const originalLabel = btn.textContent;
   btn.disabled = true;
@@ -434,6 +486,7 @@ async function handleApprove(account, btn, asDriver = false) {
     const approval = asDriver ? { approved: true, isDriver: true } : { approved: true };
     // If this sign-up had been rejected earlier, clear that now.
     await updateDoc(doc(db, "employees", account.id), { ...approval, rejected: deleteField(), rejectionReason: deleteField(), rejectedAt: deleteField() });
+    logAudit({ action: "account.approved", targetType: "account", target: account.id, to: "approved", summary: `Approved ${accountSummary(account)}` });
     sendAccountActionEmail({ ...account, isDriver: asDriver || account.isDriver }, "approved", "", null);
     // The live listener re-renders the row — nothing else to do.
   } catch (error) {
@@ -458,6 +511,7 @@ async function handleToggleDriver(account, btn) {
   btn.textContent = "Saving...";
   try {
     await updateDoc(doc(db, "employees", account.id), { isDriver: makeDriver });
+    logAudit({ action: "account.role_changed", targetType: "account", target: account.id, from: makeDriver ? "employee" : "rider", to: makeDriver ? "rider" : "employee", summary: `${accountSummary(account)} is now ${makeDriver ? "a Rider" : "an Employee"}` });
   } catch (error) {
     console.error("Couldn't change driver status:", error);
     btn.disabled = false;
@@ -737,6 +791,7 @@ function handleSuspend(account) {
         suspendedUntil,
         suspensionReason: reason
       });
+      logAudit({ action: "account.suspended", targetType: "account", target: account.id, to: untilDate.toISOString().slice(0, 10), summary: `Suspended ${accountSummary(account)} until ${untilDate.toLocaleDateString()}: ${reason}` });
       await sendAccountActionEmail(account, "suspended", reason, untilDate);
       await refreshCustomers(account);
       close();
@@ -762,6 +817,7 @@ async function handleLiftSuspension(account) {
     await updateDoc(doc(db, collectionForRole(account.role), account.id), {
       suspendedUntil: deleteField()
     });
+    logAudit({ action: "account.suspension_lifted", targetType: "account", target: account.id, summary: `Lifted the suspension on ${accountSummary(account)}` });
     await refreshCustomers(account);
   } catch (error) {
     console.error("Couldn't lift suspension:", error);
@@ -823,6 +879,7 @@ function handleReject(account) {
         rejectionReason: reason,
         rejectedAt: serverTimestamp()
       });
+      logAudit({ action: "account.rejected", targetType: "account", target: account.id, summary: `Rejected the sign-up of ${accountSummary(account)}: ${reason}` });
       // Tell them by email too; a failure here never undoes the rejection.
       sendAccountActionEmail(account, "rejected", reason, null);
       close();
@@ -885,6 +942,7 @@ function handleTerminate(account) {
     try {
       await sendAccountActionEmail(account, "terminated", reason, null);
       await deleteDoc(doc(db, collectionForRole(account.role), account.id));
+      logAudit({ action: "account.terminated", targetType: "account", target: account.id, from: account.role, summary: `Terminated ${accountSummary(account)} (${account.role}): ${reason}` });
       await refreshCustomers(account, true);
       close();
     } catch (error) {

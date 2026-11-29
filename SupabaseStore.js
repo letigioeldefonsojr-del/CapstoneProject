@@ -2,6 +2,7 @@
 
 import { auth } from "./firebase-config.js";
 import { SUPABASE_URL, SUPABASE_KEY } from "./SupabaseConfig.js";
+import { branchParam } from "./Branch.js?v=20261130a";
 
 const money = (n) => (n === null || n === undefined || Number.isNaN(Number(n)) ? null : `₱${Number(n).toFixed(2)}`);
 
@@ -9,7 +10,16 @@ export class StoreError extends Error {
   constructor(code, message) { super(message || code); this.code = code; }
 }
 
+// Calls that read or change one branch's stock. For an admin they carry the branch chosen in the sidebar;
+// for an employee the server uses the branch an admin assigned (any other branch is refused).
+const BRANCH_ACTIONS = new Set(["apply_sale", "restock", "scan_stock", "list_products", "stock_summary", "search",
+  "lookup_barcode", "get_products", "patch_products", "record_sale", "log_movement", "list_sales", "list_movements", "set_stock"]);
+
 async function call(action, payload = {}) {
+  if (BRANCH_ACTIONS.has(action) && payload.branch === undefined) {
+    const b = branchParam();
+    if (b) payload = { ...payload, branch: b };
+  }
   const user = auth.currentUser;
   if (!user) throw new StoreError("not_signed_in", "You are signed out. Please sign in again.");
   const token = await user.getIdToken();
@@ -53,6 +63,8 @@ export function rowToProduct(row) {
     price: hasVariants ? null : money(row.price),
     wholesalePrice: hasVariants ? null : money(row.wholesale_price),
     stockCount: row.stock_count,
+    stockTotal: row.stock_total ?? undefined, // all branches together (stockCount is this branch only)
+    branchId: row.branch || undefined,
     available: row.available,
     barcode: row.barcode || null,
     barcodes: row.barcodes || [],
@@ -85,8 +97,9 @@ export async function applySale(lines, ref) {
   return data.updated;
 }
 
-export async function restock(lines) {
-  const data = await call("restock", { items: toItems(lines) });
+// The stock goes back to `branch` (a refund returns it to the branch the sale was made at).
+export async function restock(lines, branch) {
+  const data = await call("restock", { items: toItems(lines), ...(branch ? { branch } : {}) });
   return data.updated;
 }
 
@@ -174,7 +187,8 @@ export async function readCachedList() {
     const db = await idb();
     return await new Promise((resolve) => {
       const r = db.transaction("kv").objectStore("kv").get("list");
-      r.onsuccess = () => resolve(r.result || null);
+      // A saved list belongs to one branch: never show another branch's stock numbers.
+      r.onsuccess = () => resolve(r.result && (r.result.branch || "") === (branchParam() || "") ? r.result : null);
       r.onerror = () => resolve(null);
     });
   } catch { return null; }
@@ -182,7 +196,7 @@ export async function readCachedList() {
 export async function writeCachedList(products) {
   try {
     const db = await idb();
-    db.transaction("kv", "readwrite").objectStore("kv").put({ at: Date.now(), uid: auth.currentUser?.uid || null, products }, "list");
+    db.transaction("kv", "readwrite").objectStore("kv").put({ at: Date.now(), uid: auth.currentUser?.uid || null, branch: branchParam() || "", products }, "list");
   } catch { /* ignore */ }
 }
 
@@ -221,13 +235,13 @@ function stamp(iso) {
 const num = (v) => (v === null || v === undefined ? null : Number(v));
 
 export function saleFromRow(r) {
-  return { ...(r.data || {}), id: r.id, createdAt: stamp(r.created_at) };
+  return { ...(r.data || {}), id: r.id, branch: r.branch_id || (r.data || {}).branch || null, createdAt: stamp(r.created_at) };
 }
 export function movementFromRow(r) {
   return {
     id: r.id, productId: r.product_id, productName: r.product_name, variantName: r.variant_name || null,
     type: r.type, previousStock: r.previous_stock, newStock: r.new_stock, unitPrice: num(r.unit_price),
-    posSaleId: r.pos_sale_id || null, posRefundId: r.pos_refund_id || null,
+    posSaleId: r.pos_sale_id || null, posRefundId: r.pos_refund_id || null, branchId: r.branch_id || null,
     performedByEmail: r.performed_by_email, performedByRole: r.performed_by_role,
     createdAt: stamp(r.created_at)
   };
@@ -258,11 +272,12 @@ export async function getSale(id) {
 }
 
 // Every sale between two dates, newest first.
-export async function listSales(from, to) {
+export async function listSales(from, to, opts = {}) {
   const all = [];
   for (let offset = 0; offset < 200000; offset += 1000) {
     const data = await call("list_sales", {
-      from: from ? from.toISOString() : null, to: to ? to.toISOString() : null, offset, limit: 1000
+      from: from ? from.toISOString() : null, to: to ? to.toISOString() : null, offset, limit: 1000,
+      ...(opts.allBranches ? { allBranches: true } : {})
     });
     all.push(...data.sales.map(saleFromRow));
     if (data.done) break;
@@ -297,7 +312,8 @@ export async function listMovements(opts = {}) {
   for (let offset = 0; offset < cap; offset += 1000) {
     const data = await call("list_movements", {
       type: opts.type || null, from: opts.from ? opts.from.toISOString() : null,
-      to: opts.to ? opts.to.toISOString() : null, offset, limit: Math.min(1000, cap - offset)
+      to: opts.to ? opts.to.toISOString() : null, offset, limit: Math.min(1000, cap - offset),
+      ...(opts.allBranches ? { allBranches: true } : {})
     });
     out.push(...data.movements.map(movementFromRow));
     if (data.done) break;
@@ -315,6 +331,33 @@ export async function listDaily(fromDay) {
 export async function listNotifications(limit = 100) {
   const data = await call("list_notifications", { limit });
   return data.notifications.map((n) => ({ ...(n.data || {}), id: n.id, message: n.message, createdAt: stamp(n.created_at) }));
+}
+
+// ---- Branches and the audit trail ----
+export async function listBranches() {
+  return await call("list_branches");           // { branches, role, assigned, branch, locked }
+}
+export async function listStockByBranch(productId) {
+  return await call("list_stock_by_branch", { id: productId });  // { product, rows:[{variant,branch_id,qty}] }
+}
+export async function setStock(productId, variant, value, reason, branch) {
+  return (await call("set_stock", { id: productId, variant: variant || "", value, reason: reason || null, ...(branch ? { branch } : {}) })).result;
+}
+export async function transferStock({ id, variant, from, to, qty, note }) {
+  return (await call("transfer_stock", { id, variant: variant || "", from, to, qty, note: note || null })).result;
+}
+export async function branchOverview() {
+  return await call("branch_overview");         // { branches:[...], mismatches:[...], mismatchCount }
+}
+export async function setStaffBranch(uid, branch, name) {
+  await call("set_staff_branch", { uid, branch: branch || null, name: name || null });
+}
+// Audit entries, newest first. filters: { entity, actorUid, branch, q, from, to, offset, limit }
+export async function listAudit(filters = {}) {
+  const data = await call("list_audit", {
+    ...filters, from: filters.from ? filters.from.toISOString() : null, to: filters.to ? filters.to.toISOString() : null
+  });
+  return { entries: data.entries, done: data.done };
 }
 
 // A new product id (same style as before: 20 random letters and digits).

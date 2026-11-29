@@ -5,7 +5,7 @@ import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.13.0/f
 import {
   collection, doc, getDoc, getDocs, query, orderBy, startAfter, limit, documentId
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
-import { importHistory } from "./SupabaseStore.js?v=20261030l";
+import { importHistory } from "./SupabaseStore.js?v=20261130a";
 
 const BATCH = 300;
 const btn = document.getElementById("start-btn");

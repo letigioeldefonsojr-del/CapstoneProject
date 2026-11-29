@@ -28,13 +28,13 @@ const cors = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
 
-async function verify(idToken: string): Promise<string> {
+async function verify(idToken: string): Promise<{ uid: string; email: string | null }> {
   const { payload } = await jwtVerify(idToken, jwks, {
     issuer: `https://securetoken.google.com/${PROJECT_ID}`,
     audience: PROJECT_ID,
   });
   if (!payload.sub) throw new Error("no subject");
-  return payload.sub;
+  return { uid: payload.sub, email: typeof payload.email === "string" ? payload.email : null };
 }
 
 // Looks up a Firestore document with the user's OWN token (so Firestore's rules decide).
@@ -58,38 +58,111 @@ async function fsGet(path: string, idToken: string): Promise<{ status: number; j
 }
 
 // What Firebase says this person is right now: admin, employee, none, or unknown (couldn't ask).
-async function lookupRole(uid: string, idToken: string): Promise<"admin" | "employee" | "none" | "unknown"> {
+// For employees it also returns the branch an admin assigned to them (employees.branchId) and their name.
+type Verdict = { role: "admin" | "employee" | "none" | "unknown"; branch: string | null; name: string | null };
+const fsString = (f: any, k: string): string | null => {
+  const v = f?.[k]?.stringValue;
+  return typeof v === "string" && v.trim() ? v.trim() : null;
+};
+async function lookupRole(uid: string, idToken: string): Promise<Verdict> {
   const adm = await fsGet(`admins/${uid}`, idToken);
-  if (adm.status === 200) return "admin";
-  if (adm.status !== 404 && adm.status !== 403) return "unknown";
+  if (adm.status === 200) {
+    const f = adm.json?.fields ?? {};
+    return { role: "admin", branch: null, name: fsString(f, "firstName") ?? fsString(f, "name") };
+  }
+  if (adm.status !== 404 && adm.status !== 403) return { role: "unknown", branch: null, name: null };
   const emp = await fsGet(`employees/${uid}`, idToken);
-  if (emp.status === 404 || emp.status === 403) return "none";
-  if (emp.status !== 200) return "unknown";
+  if (emp.status === 404 || emp.status === 403) return { role: "none", branch: null, name: null };
+  if (emp.status !== 200) return { role: "unknown", branch: null, name: null };
   const f = emp.json?.fields ?? {};
   const approved = f.approved?.booleanValue !== false;
   const driver = f.isDriver?.booleanValue === true;
   const until = f.suspendedUntil?.timestampValue ? Date.parse(f.suspendedUntil.timestampValue) : 0;
-  if (!approved || driver || until > Date.now()) return "none";
-  return "employee";
+  if (!approved || driver || until > Date.now()) return { role: "none", branch: null, name: null };
+  return { role: "employee", branch: fsString(f, "branchId"), name: fsString(f, "firstName") ?? fsString(f, "name") };
 }
 
 let bestSellersCache: { at: number; ids: string[] } | null = null;
-const ROLE_RECHECK_MS = 60 * 60 * 1000; // saved roles are re-checked against Firebase every hour
+const ROLE_RECHECK_MS = 10 * 60 * 1000; // saved roles (and branches) are re-checked against Firebase every 10 minutes
 
-async function staffRole(uid: string, idToken: string): Promise<"admin" | "employee" | null> {
+type StaffInfo = { role: "admin" | "employee"; branch: string | null; name: string | null; email: string | null };
+
+async function staffInfo(uid: string, idToken: string, email: string | null): Promise<StaffInfo | null> {
   const { data: row } = await admin.from("staff").select("*").eq("firebase_uid", uid).maybeSingle();
   const checked = row?.checked_at ? Date.parse(row.checked_at) : 0;
-  if (row?.role && Date.now() - checked < ROLE_RECHECK_MS) return row.role;
+  const fromRow = (): StaffInfo => ({ role: row.role, branch: row.branch_id ?? null, name: row.name ?? null, email: row.email ?? email });
+  if (row?.role && Date.now() - checked < ROLE_RECHECK_MS) return fromRow();
 
   const verdict = await lookupRole(uid, idToken);
-  if (verdict === "unknown") return row?.role ?? null; // Firebase unreachable: keep what we knew
-  if (verdict === "none") {
+  if (verdict.role === "unknown") return row?.role ? fromRow() : null; // Firebase unreachable: keep what we knew
+  if (verdict.role === "none") {
     if (row) await admin.from("staff").delete().eq("firebase_uid", uid); // removed, unapproved or suspended
     return null;
   }
-  const up = await admin.from("staff").upsert({ firebase_uid: uid, role: verdict, checked_at: new Date().toISOString() });
-  if (up.error) await admin.from("staff").upsert({ firebase_uid: uid, role: verdict }); // before the checked_at column exists
-  return verdict;
+  const rec = {
+    firebase_uid: uid, role: verdict.role, branch_id: verdict.role === "employee" ? verdict.branch : null,
+    name: verdict.name, email, checked_at: new Date().toISOString(),
+  };
+  const up = await admin.from("staff").upsert(rec);
+  if (up.error) await admin.from("staff").upsert({ firebase_uid: uid, role: verdict.role }); // before the new columns exist
+  return { role: verdict.role, branch: rec.branch_id, name: verdict.name, email };
+}
+
+async function staffRole(uid: string, idToken: string): Promise<"admin" | "employee" | null> {
+  return (await staffInfo(uid, idToken, null))?.role ?? null;
+}
+
+// ---- Branches: every stock change and every stock number belongs to ONE branch ----
+type Branch = { id: string; name: string; short_name: string; accepts_delivery: boolean; is_main: boolean };
+let branchCache: { at: number; rows: Branch[] } | null = null;
+async function loadBranches(): Promise<Branch[]> {
+  if (branchCache && Date.now() - branchCache.at < 60_000) return branchCache.rows;
+  const { data, error } = await admin.from("branches").select("*").eq("active", true).order("sort_order");
+  if (error || !data || data.length === 0) throw new Error("branches are not set up (run supabase/14_branches_and_audit.sql)");
+  branchCache = { at: Date.now(), rows: data as Branch[] };
+  return branchCache.rows;
+}
+
+// Which branch this request works on. Admins may pick any branch (default: the main one).
+// An employee is locked to the branch an admin assigned (unassigned staff work in the main branch):
+// asking for another branch is refused, so one branch can never touch another branch's stock.
+async function branchFor(info: StaffInfo | null, requested: unknown): Promise<{ id: string } | { error: string }> {
+  const rows = await loadBranches();
+  const main = rows.find((b) => b.is_main) ?? rows[0];
+  const wanted = requested === undefined || requested === null || requested === "" ? null : matchBranch(rows, requested);
+  if (requested !== undefined && requested !== null && requested !== "" && !wanted) return { error: "unknown_branch" };
+  if (!info || info.role === "admin") return { id: (wanted ?? main).id };
+  const home = (info.branch ? matchBranch(rows, info.branch) : null) ?? main;
+  if (wanted && wanted.id !== home.id) return { error: "wrong_branch" };
+  return { id: home.id };
+}
+
+// The same product rows, but with the stock numbers of ONE branch (the all-branch total is kept as stock_total).
+async function overlayBranch(rows: any[], branch: string): Promise<any[]> {
+  if (rows.length === 0) return rows;
+  const { data, error } = await admin.rpc("branch_stock_for", { b: branch, ids: rows.map((r) => r.id) });
+  if (error) throw new Error("branch stock lookup failed: " + error.message);
+  const maps = new Map<string, Map<string, number>>();
+  for (const r of data ?? []) {
+    if (!maps.has(r.product_id)) maps.set(r.product_id, new Map());
+    maps.get(r.product_id)!.set(r.variant, Number(r.qty));
+  }
+  return rows.map((r) => ({ ...applyBranchNumbers(r, maps.get(r.id)), stock_total: r.stock_count ?? null, branch }));
+}
+
+// Audit trail: who did what, when, where. Never blocks the work itself, but a failure is logged loudly.
+async function audit(actor: { uid: string; email: string | null; name: string | null; role: string }, branch: string | null,
+  entries: { action: string; entity: string; entity_id?: string | null; summary: string; detail?: any; ref?: string | null }[]) {
+  if (entries.length === 0) return;
+  const rows = entries.map((e) => ({
+    actor_uid: actor.uid, actor_email: actor.email, actor_name: actor.name, actor_role: actor.role, branch_id: branch,
+    action: e.action, entity: e.entity, entity_id: e.entity_id ?? null, summary: e.summary.slice(0, 500),
+    detail: e.detail ?? {}, ref: e.ref ?? null,
+  }));
+  for (let i = 0; i < rows.length; i += 200) {
+    const { error } = await admin.from("audit_log").insert(rows.slice(i, i + 200));
+    if (error) console.error("AUDIT WRITE FAILED:", error.message, JSON.stringify(rows.slice(i, i + 3)));
+  }
 }
 
 // ---- BEGIN PURE HELPERS (no network; tested on their own) ----
@@ -102,6 +175,78 @@ const money = (v: any): number | null => {
   return Number.isNaN(n) ? null : n;
 };
 const STAFF_FIELDS = ["stockCount", "available", "flavors", "barcode", "barcodes", "searchTokens"];
+
+// A branch asked for by id ("banaba") or by its full name ("Banaba East, Batangas City"), whichever the app saved.
+function matchBranch(rows: { id: string; name: string; short_name?: string }[], v: unknown) {
+  const t = String(v ?? "").trim().toLowerCase();
+  if (!t) return null;
+  return rows.find((b) => b.id.toLowerCase() === t || b.name.toLowerCase() === t || (b.short_name ?? "").toLowerCase() === t) ?? null;
+}
+
+const variantKey = (f: any): string | null => (f && typeof f === "object" ? (f.name ?? f.flavor ?? f.label ?? null) : null);
+const isTracked = (n: unknown) => n !== null && n !== undefined && n !== "";
+
+// Replaces the all-branch stock numbers of a product row with ONE branch's numbers.
+// `m` maps "" (the product) and variant names to that branch's count; a missing entry means 0.
+function applyBranchNumbers(row: any, m: Map<string, number> | undefined) {
+  const get = (v: string) => m?.get(v) ?? 0;
+  const out = { ...row };
+  if (isTracked(row.stock_count)) { out.stock_count = get(""); out.available = out.stock_count > 0; }
+  if (Array.isArray(row.flavors)) {
+    out.flavors = row.flavors.map((f: any) => {
+      if (!f || typeof f !== "object" || !isTracked(f.stock)) return f;
+      const q = get(String(variantKey(f)));
+      return { ...f, stock: q, available: q > 0 };
+    });
+  }
+  return out;
+}
+
+// An inventory edit arrives with the stock numbers of the branch being edited. The products row must keep
+// the all-branch TOTALS (the database recalculates them), so this takes the typed numbers out of `row`
+// and returns them as a per-branch patch: { id, set: { "": 12, "Cheese": 5 }, keep: ["", "Cheese"] }.
+// `set` = counts to save for this branch; `keep` = every variant that still tracks stock (the rest are dropped).
+// Returns null when the edit does not touch stock at all.
+function takeStockPatch(existing: any | undefined, row: any, fields: Record<string, any>) {
+  if (!("stockCount" in fields) && !("flavors" in fields)) return null;
+  const toInt = (x: unknown) => Math.max(0, Math.trunc(Number(x) || 0));
+  const set: Record<string, number> = {};
+  if ("stockCount" in fields && isTracked(row.stock_count)) {
+    set[""] = toInt(row.stock_count);
+    row.stock_count = isTracked(existing?.stock_count) ? existing.stock_count : 0;
+  }
+  if ("flavors" in fields && Array.isArray(row.flavors)) {
+    const before = new Map<string, any>((Array.isArray(existing?.flavors) ? existing.flavors : []).map((f: any) => [String(variantKey(f)), f] as [string, any]));
+    row.flavors = row.flavors.map((f: any) => {
+      if (!f || typeof f !== "object" || !isTracked(f.stock)) return f;
+      const name = String(variantKey(f));
+      set[name] = toInt(f.stock);
+      const old = before.get(name);
+      return { ...f, stock: isTracked(old?.stock) ? Number(old.stock) : 0, available: old?.available ?? false };
+    });
+  }
+  const keep: string[] = [];
+  if (isTracked(row.stock_count)) keep.push("");
+  for (const f of Array.isArray(row.flavors) ? row.flavors : []) if (f && typeof f === "object" && isTracked(f.stock)) keep.push(String(variantKey(f)));
+  return { id: row.id as string, set, keep };
+}
+
+// What changed on a product, for the audit trail (stock is audited separately, per branch, by the database).
+function productChanges(before: any | undefined, after: any, wsBefore: any, wsAfter: any) {
+  const ch: Record<string, { from: unknown; to: unknown }> = {};
+  const cmp = (k: string, a: unknown, b: unknown) => { if (JSON.stringify(a ?? null) !== JSON.stringify(b ?? null)) ch[k] = { from: a ?? null, to: b ?? null }; };
+  cmp("name", before?.name, after.name);
+  cmp("category", before?.category, after.category);
+  cmp("price", before ? Number(before.price) : undefined, Number(after.price));
+  cmp("wholesale_price", wsBefore?.wholesale_price !== undefined ? wsBefore?.wholesale_price : null, wsAfter?.wholesale_price ?? null);
+  cmp("barcode", before?.barcode, after.barcode);
+  cmp("sku", before?.sku, after.sku);
+  const pickV = (list: any[]) => Object.fromEntries((Array.isArray(list) ? list : []).filter((f) => f && typeof f === "object")
+    .map((f) => [String(variantKey(f)), { price: f.price ?? null, barcode: f.barcode ?? null }]));
+  cmp("variants", pickV(before?.flavors ?? []), pickV(after.flavors ?? []));
+  cmp("variant_wholesale", wsBefore?.variant_prices ?? {}, wsAfter?.variant_prices ?? {});
+  return ch;
+}
 
 // Applies an edit written in the app's own field names ({ price: "₱45.00", stockCount: 3, ... })
 // to a products row, returning the new row and the new wholesale prices.
@@ -173,6 +318,29 @@ async function withWholesale(rows: any[]) {
   }));
 }
 
+// The branch a customer-app call is about. `given` = the app really named one (otherwise: the main branch).
+async function appBranch(body: any): Promise<{ id: string; given: boolean } | { error: string }> {
+  const rows = await loadBranches();
+  const main = rows.find((b) => b.is_main) ?? rows[0];
+  const asked = body?.branch;
+  if (asked === undefined || asked === null || asked === "") return { id: main.id, given: false };
+  const hit = matchBranch(rows, asked);
+  return hit ? { id: hit.id, given: true } : { error: "unknown_branch" };
+}
+const firstBranch = (items: any): string | null => (Array.isArray(items) && items[0]?.branch ? String(items[0].branch) : null);
+
+const BRANCH_ACTIONS = new Set(["apply_sale", "restock", "scan_stock", "list_products", "stock_summary", "search",
+  "lookup_barcode", "get_products", "patch_products", "record_sale", "log_movement", "list_sales", "list_movements",
+  "list_stock_by_branch", "set_stock"]);
+
+// Sales and stock log lines carry their branch. Older rows (from before branches) belong to the main branch.
+// Admins can ask for every branch at once with allBranches:true; everyone else sees only their own branch.
+async function onlyBranch(q: any, branch: string, role: string, all: unknown) {
+  if (role === "admin" && all === true) return q;
+  const main = (await loadBranches()).find((b) => b.is_main)?.id;
+  return branch === main ? q.or(`branch_id.eq.${branch},branch_id.is.null`) : q.eq("branch_id", branch);
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
@@ -182,7 +350,8 @@ Deno.serve(async (req) => {
   if (!token) return json({ error: "not_signed_in" }, 401);
 
   let uid: string;
-  try { uid = await verify(token); } catch { return json({ error: "bad_token" }, 401); }
+  let callerEmail: string | null = null;
+  try { const who = await verify(token); uid = who.uid; callerEmail = who.email; } catch { return json({ error: "bad_token" }, 401); }
 
   let body: any;
   try { body = await req.json(); } catch { return json({ error: "bad_json" }, 400); }
@@ -210,6 +379,9 @@ Deno.serve(async (req) => {
         await admin.from("applied_sales").delete().eq("ref", `restocked:${key}`);
         return json({ error: error.message }, 409);
       }
+      await audit({ uid, email: callerEmail, name: null, role: isAdminCaller ? "admin" : "rider" }, firstBranch(rec.r),
+        [{ action: "stock.order_returned", entity: "order", entity_id: ref, ref,
+           summary: `Order ${ref.slice(0, 6)} could not be delivered: items put back in stock`, detail: { items: rec.r } }]);
       return json({ ok: true, updated: data });
     } catch (e) {
       return json({ error: String((e as Error)?.message ?? e) }, 500);
@@ -227,8 +399,17 @@ Deno.serve(async (req) => {
           const lim = Math.min(Math.max(Number(body.limit) || 1000, 1), 1000);
           const { data, error } = await admin.from("products").select("*").order("id").range(offset, offset + lim - 1);
           if (error) return json({ error: error.message }, 400);
-          const rows = (await withWholesale(data ?? [])).map(pub);
-          return json({ ok: true, products: rows, done: (data ?? []).length < lim });
+          // With body.branch the stock numbers are that branch's (what the shopper can really get there).
+          const forBranch = await appBranch(body);
+          if ("error" in forBranch) return json({ error: forBranch.error }, 400);
+          let rows = await withWholesale(data ?? []);
+          if (forBranch.given) rows = await overlayBranch(rows, forBranch.id);
+          return json({ ok: true, products: rows.map(pub), done: (data ?? []).length < lim, branch: forBranch.given ? forBranch.id : null });
+        }
+        // The branches (id, name, whether it delivers) so the app can offer the same list the store uses.
+        case "app_branches": {
+          const rows = await loadBranches();
+          return json({ ok: true, branches: rows.map((b) => ({ id: b.id, name: b.name, short_name: b.short_name, accepts_delivery: b.accepts_delivery, is_main: b.is_main })) });
         }
         // Fresh copies of specific products. body.ids (max 200)
         case "app_get_products": {
@@ -236,7 +417,11 @@ Deno.serve(async (req) => {
           if (ids.length === 0) return json({ ok: true, products: [] });
           const { data, error } = await admin.from("products").select("*").in("id", ids);
           if (error) return json({ error: error.message }, 400);
-          return json({ ok: true, products: (await withWholesale(data ?? [])).map(pub) });
+          const forBranch = await appBranch(body);
+          if ("error" in forBranch) return json({ error: forBranch.error }, 400);
+          let rows = await withWholesale(data ?? []);
+          if (forBranch.given) rows = await overlayBranch(rows, forBranch.id);
+          return json({ ok: true, products: rows.map(pub), branch: forBranch.given ? forBranch.id : null });
         }
         // The best-selling product ids of the last 30 days, worked out from what customer orders
         // took from stock (no Firebase reads). Orders whose stock was given back are not counted.
@@ -282,7 +467,11 @@ Deno.serve(async (req) => {
             const q = Number(it?.qty);
             if (!it?.id || !Number.isInteger(q) || q < 1 || q > 5000) return json({ error: "bad_quantity" }, 400);
           }
-          const clean = items.map((it) => ({ id: String(it.id), variant: it.variant ?? null, qty: Number(it.qty) }));
+          // The stock comes from ONE branch: the one the customer picked for pickup, or the delivering branch.
+          // body.branch may be the id ("banaba") or the name the app saves as pickupBranch / deliveryBranch.
+          const forBranch = await appBranch(body);
+          if ("error" in forBranch) return json({ error: forBranch.error }, 400);
+          const clean = items.map((it) => ({ id: String(it.id), variant: it.variant ?? null, qty: Number(it.qty), branch: forBranch.id }));
           const key = `app:${uid}:${ref}`;
           // A real shopper places a handful of orders an hour. Cap NEW orders per person so a
           // script can't drain the shelves with made-up references (repeats of a ref are free).
@@ -293,11 +482,16 @@ Deno.serve(async (req) => {
               .like("ref", `items:app:${uid}:%`).gte("at", since);
             if ((count ?? 0) >= 20) return json({ error: "too_many_orders" }, 429);
           }
-          const { data, error } = await admin.rpc("apply_sale", { items: clean, sale_ref: key });
-          if (error) return json({ error: error.message }, 409);
-          // remember what was taken, so only that exact amount can be given back
+          const { data, error } = await admin.rpc("apply_sale", { items: clean, sale_ref: key, p_branch: forBranch.id });
+          if (error) return json({ error: error.message, branch: forBranch.id }, 409);
+          // remember what was taken (and from which branch), so only that exact amount can be given back
           await admin.from("applied_sales").upsert({ ref: `items:${key}`, r: clean });
-          return json({ ok: true, updated: data });
+          if (!seen) {
+            await audit({ uid, email: callerEmail, name: null, role: "customer" }, forBranch.id,
+              [{ action: "stock.order", entity: "order", entity_id: ref, ref,
+                 summary: `Order ${ref.slice(0, 6)}: ${clean.length} item line(s) taken from ${forBranch.id}`, detail: { items: clean } }]);
+          }
+          return json({ ok: true, updated: data, branch: forBranch.id });
         }
         // Give back what app_apply_sale took for this ref (once). body: { ref }
         case "app_restock": {
@@ -312,6 +506,9 @@ Deno.serve(async (req) => {
             await admin.from("applied_sales").delete().eq("ref", `restocked:${key}`);
             return json({ error: error.message }, 409);
           }
+          await audit({ uid, email: callerEmail, name: null, role: "customer" }, firstBranch(rec.r),
+            [{ action: "stock.order_returned", entity: "order", entity_id: ref, ref,
+               summary: `Order ${ref.slice(0, 6)} cancelled by the customer: items put back in stock`, detail: { items: rec.r } }]);
           return json({ ok: true, updated: data });
         }
         // Tell the staff something happened (a customer placed or cancelled an order).
@@ -339,22 +536,33 @@ Deno.serve(async (req) => {
     }
   }
 
-  const role = await staffRole(uid, token);
-  if (!role) return json({ error: "not_staff" }, 403);
+  const info = await staffInfo(uid, token, callerEmail);
+  if (!info) return json({ error: "not_staff" }, 403);
+  const role = info.role;
+  const actor = { uid, email: callerEmail ?? info.email, name: info.name, role };
+  // The branch this request works on (employees are locked to their own branch; see branchFor).
+  const where = await branchFor(info, body.branch);
+  if ("error" in where) {
+    // Only the actions that touch stock need a valid branch; the rest of the actions ignore it.
+    if (BRANCH_ACTIONS.has(body.action)) return json({ error: where.error }, where.error === "wrong_branch" ? 403 : 400);
+  }
+  const branch: string = "id" in where ? where.id : "";
 
   try {
     switch (body.action) {
       // Sale: deduct stock safely. body.items = [{id, variant, qty}]
       case "apply_sale": {
-        const { data, error } = await admin.rpc("apply_sale", { items: body.items, sale_ref: body.ref ?? null });
-        if (error) return json({ error: error.message }, 409);
-        return json({ ok: true, updated: data });
+        const { data, error } = await admin.rpc("apply_sale", { items: body.items, sale_ref: body.ref ?? null, p_branch: branch });
+        if (error) return json({ error: error.message, branch }, 409);
+        return json({ ok: true, updated: data, branch });
       }
-      // Refund or undo a failed sale. body.items = [{id, variant, qty}]
+      // Refund or undo a failed sale. body.items = [{id, variant, qty}]; the stock goes back to body.branch
+      // (an employee can only put it back at their own branch).
       case "restock": {
-        const { data, error } = await admin.rpc("restock", { items: body.items });
-        if (error) return json({ error: error.message }, 409);
-        return json({ ok: true, updated: data });
+        const items = (Array.isArray(body.items) ? body.items : []).map((it: any) => ({ id: it.id, variant: it.variant ?? null, qty: it.qty }));
+        const { data, error } = await admin.rpc("restock", { items, p_branch: branch });
+        if (error) return json({ error: error.message, branch }, 409);
+        return json({ ok: true, updated: data, branch });
       }
       // Admin rejects a customer's online order: give back exactly what the app took for it (once).
       // body: { userId, ref }  - the same ref the customer app used when it took the stock.
@@ -373,6 +581,8 @@ Deno.serve(async (req) => {
           await admin.from("applied_sales").delete().eq("ref", `restocked:${key}`);
           return json({ error: error.message }, 409);
         }
+        await audit(actor, firstBranch(rec.r), [{ action: "stock.order_returned", entity: "order", entity_id: ref, ref,
+          summary: `Order ${ref.slice(0, 6)} rejected: items put back in stock`, detail: { items: rec.r } }]);
         return json({ ok: true, updated: data });
       }
       // Admin only, one-time: copy old Firebase sales history into Supabase. Safe to repeat:
@@ -444,6 +654,8 @@ Deno.serve(async (req) => {
         }
         const { error } = await admin.from("products").update(patch).eq("id", body.id);
         if (error) return json({ error: error.message }, 400);
+        await audit(actor, null, [{ action: "product.barcode", entity: "product", entity_id: String(body.id),
+          summary: `${p.name || body.id}: barcode ${body.barcode} linked${body.variant ? ` to ${body.variant}` : ""}`, detail: { barcode: body.barcode, variant: body.variant ?? null } }]);
         return json({ ok: true });
       }
       // Admin only: create or edit a product. body.product = row, body.wholesale = {wholesale_price, variant_prices}
@@ -455,13 +667,20 @@ Deno.serve(async (req) => {
         if (body.wholesale) {
           await admin.from("product_wholesale").upsert({ product_id: body.product.id, ...body.wholesale });
         }
+        await audit(actor, null, [{ action: "product.update", entity: "product", entity_id: String(body.product?.id ?? ""),
+          summary: `${body.product?.name || body.product?.id}: product saved`, detail: { product: { name: body.product?.name, price: body.product?.price } } }]);
         return json({ ok: true });
       }
       // Admin only: delete products. body.ids = [...]
       case "delete_products": {
         if (role !== "admin") return json({ error: "admin_only" }, 403);
-        const { error } = await admin.from("products").delete().in("id", body.ids);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        const { data: gone } = await admin.from("products").select("id,name,price,stock_count").in("id", ids.slice(0, 100));
+        const { error } = await admin.from("products").delete().in("id", ids);
         if (error) return json({ error: error.message }, 400);
+        await audit(actor, null, [{ action: "product.delete", entity: "product", entity_id: ids.length === 1 ? ids[0] : null,
+          summary: `${ids.length} product(s) deleted${gone && gone.length ? `: ${gone.slice(0, 3).map((g: any) => g.name || g.id).join(", ")}${ids.length > 3 ? ", ..." : ""}` : ""}`,
+          detail: { ids: ids.slice(0, 500), products: gone ?? [] } }]);
         return json({ ok: true });
       }
       // ---- Inventory ----
@@ -471,23 +690,24 @@ Deno.serve(async (req) => {
         const lim = Math.min(Math.max(Number(body.limit) || 1000, 1), 1000);
         const { data, error } = await admin.from("products").select("*").order("id").range(offset, offset + lim - 1);
         if (error) return json({ error: error.message }, 400);
-        return json({ ok: true, products: await withWholesale(data ?? []), done: (data ?? []).length < lim });
+        const rows = await overlayBranch(await withWholesale(data ?? []), branch);
+        return json({ ok: true, products: rows, done: (data ?? []).length < lim, branch });
       }
       // Sidebar badge + Dashboard numbers: total product count and the products
       // that might need an alert (low/out stock, or variant products), lowest first.
       case "stock_summary": {
-        const { count } = await admin.from("products").select("id", { count: "exact", head: true });
-        const cols = "id,name,category,stock_count,available,flavors,barcode,barcodes,price,extra,created_at";
-        const flat = await admin.from("products").select(cols)
-          .or("stock_count.lte.99,available.eq.false,stock_count.is.null")
-          .order("stock_count", { ascending: true, nullsFirst: false }).limit(400);
+        const [{ count }, flat] = await Promise.all([
+          admin.from("products").select("id", { count: "exact", head: true }),
+          admin.rpc("stock_alert_rows", { b: branch, lim: 400 }),
+        ]);
         if (flat.error) return json({ error: flat.error.message }, 400);
-        return json({ ok: true, total: count ?? 0, products: flat.data ?? [] });
+        const rows = await overlayBranch(flat.data ?? [], branch);
+        return json({ ok: true, total: count ?? 0, products: rows, branch });
       }
       // ---- Sales records (staff) ----
       // Save a finished sale + its stock log + the daily tally. Safe to repeat for the same id.
       case "record_sale": {
-        const sale = { ...(body.sale ?? {}), cashierUid: uid };
+        const sale = { ...(body.sale ?? {}), cashierUid: uid, branch };
         if (!body.id || !Array.isArray(sale.items) || sale.items.length === 0 || sale.items.length > 100) {
           return json({ error: "bad_request" }, 400);
         }
@@ -498,7 +718,12 @@ Deno.serve(async (req) => {
           sale_id: String(body.id), sale, movements: body.movements ?? [], d: body.day ?? null, u: body.units ?? {}
         });
         if (error) return json({ error: error.message }, 409);
-        return json({ ok: true, result: data });
+        if (!data?.duplicate) {
+          await audit(actor, branch, [{ action: "sale.create", entity: "sale", entity_id: String(body.id),
+            summary: `Sale ${sale.receiptNo ?? String(body.id).slice(0, 6)}: ₱${Number(sale.total).toFixed(2)} ${sale.paymentMethod} (${sale.items.length} line${sale.items.length === 1 ? "" : "s"})`,
+            detail: { receiptNo: sale.receiptNo ?? null, total: Number(sale.total), paymentMethod: sale.paymentMethod, customer: sale.customerName ?? null } }]);
+        }
+        return json({ ok: true, result: data, branch });
       }
       case "get_sale": {
         const { data, error } = await admin.from("pos_sales").select("*").eq("id", String(body.id)).maybeSingle();
@@ -510,6 +735,7 @@ Deno.serve(async (req) => {
         const lim = Math.min(Math.max(Number(body.limit) || 1000, 1), 1000);
         const offset = Math.max(0, Number(body.offset) || 0);
         let q = admin.from("pos_sales").select("*");
+        q = await onlyBranch(q, branch, role, body.allBranches);
         if (body.from) q = q.gte("created_at", body.from);
         if (body.to) q = q.lt("created_at", body.to);
         const { data, error } = await q.order("created_at", { ascending: false }).range(offset, offset + lim - 1);
@@ -524,6 +750,9 @@ Deno.serve(async (req) => {
           refund, refund_id: String(body.refundId), movements: body.movements ?? []
         });
         if (error) return json({ error: error.message }, 409);
+        await audit(actor, data?.branch ?? null, [{ action: "refund.create", entity: "refund", entity_id: String(body.refundId), ref: String(body.saleId),
+          summary: `Refund ₱${Number(refund.total ?? 0).toFixed(2)} on ${refund.receiptNo ?? `sale ${String(body.saleId).slice(0, 6)}`}: ${String(refund.reason ?? "").slice(0, 120)}`,
+          detail: { saleId: String(body.saleId), total: Number(refund.total ?? 0), reason: refund.reason ?? null, restocked: refund.restock ?? null, status: body.update?.refundStatus ?? null } }]);
         return json({ ok: true, result: data });
       }
       // One stock log line (manual edit, count, scanner sale). body: { movement, day, units }
@@ -535,7 +764,9 @@ Deno.serve(async (req) => {
           variant_name: m.variantName || null, type: m.type,
           previous_stock: m.previousStock ?? null, new_stock: m.newStock ?? null,
           unit_price: typeof m.unitPrice === "number" ? m.unitPrice : null,
-          performed_by_email: m.performedByEmail ?? null, performed_by_role: role
+          // who did it comes from the verified login, never from what the page says
+          performed_by_email: callerEmail ?? info.email ?? m.performedByEmail ?? null, performed_by_role: role,
+          branch_id: branch
         });
         if (error) return json({ error: error.message }, 400);
         if (m.type === "sale" && body.day && body.units) await admin.rpc("bump_daily", { d: body.day, u: body.units });
@@ -546,6 +777,7 @@ Deno.serve(async (req) => {
         const lim = Math.min(Math.max(Number(body.limit) || 1000, 1), 1000);
         const offset = Math.max(0, Number(body.offset) || 0);
         let q = admin.from("stock_movements").select("*");
+        q = await onlyBranch(q, branch, role, body.allBranches);
         if (body.type) q = q.eq("type", String(body.type));
         if (body.from) q = q.gte("created_at", body.from);
         if (body.to) q = q.lt("created_at", body.to);
@@ -580,13 +812,22 @@ Deno.serve(async (req) => {
           }
         }
         const ids = items.map((it) => String(it.id));
-        const { data: rows, error: e1 } = await admin.from("products").select("*").in("id", ids);
+        // 100 ids at a time: one .in() with hundreds of ids makes the request URL too long.
+        const idChunks: string[][] = [];
+        for (let i = 0; i < ids.length; i += 100) idChunks.push(ids.slice(i, i + 100));
+        const [rowParts, wsParts] = await Promise.all([
+          Promise.all(idChunks.map((c) => admin.from("products").select("*").in("id", c))),
+          Promise.all(idChunks.map((c) => admin.from("product_wholesale").select("*").in("product_id", c))),
+        ]);
+        const e1 = rowParts.find((r) => r.error)?.error;
         if (e1) return json({ error: e1.message }, 400);
-        const { data: wsRows } = await admin.from("product_wholesale").select("*").in("product_id", ids);
+        const rows = rowParts.flatMap((r) => r.data ?? []);
+        const wsRows = wsParts.flatMap((r) => r.data ?? []);
         const rowById = new Map<string, any>((rows ?? []).map((r: any) => [r.id, r]));
         const wsById = new Map<string, any>((wsRows ?? []).map((r: any) => [r.product_id, r]));
 
         const newRows: any[] = [], newWs: any[] = [], result: any[] = [];
+        const stockPatches: any[] = [], trail: any[] = [];
         for (const it of items) {
           const id = String(it.id);
           const existing = rowById.get(id);
@@ -594,6 +835,17 @@ Deno.serve(async (req) => {
           const base = existing ?? { id, name: "", category: "", price: 0, stock_count: null, available: true,
             barcode: null, sku: null, barcodes: [], flavors: [], extra: {} };
           const { row, wholesale } = applyFields(base, wsById.get(id), it.fields ?? {});
+          // The typed stock numbers belong to THIS branch; the products row keeps the all-branch totals.
+          const stockPatch = takeStockPatch(existing, row, it.fields ?? {});
+          if (stockPatch) stockPatches.push(stockPatch);
+          const changes = productChanges(existing, row, wsById.get(id), wholesale);
+          if (!existing) {
+            trail.push({ action: "product.create", entity: "product", entity_id: id, summary: `${row.name || id}: product created`,
+              detail: { price: row.price, category: row.category } });
+          } else if (Object.keys(changes).length > 0) {
+            trail.push({ action: "product.update", entity: "product", entity_id: id,
+              summary: `${row.name || id}: ${Object.keys(changes).join(", ")} changed`, detail: { changes } });
+          }
           const { search_text: _s, created_at: _c, ...clean } = row;
           newRows.push({ ...clean, updated_at: new Date().toISOString() });
           newWs.push({ product_id: id, ...wholesale });
@@ -605,14 +857,24 @@ Deno.serve(async (req) => {
           const r2 = await admin.from("product_wholesale").upsert(newWs);
           if (r2.error) return json({ error: r2.error.message }, 400);
         }
-        return json({ ok: true, products: result });
+        if (stockPatches.length) {
+          const r3 = await admin.rpc("apply_stock_patch", { patches: stockPatches, p_branch: branch, actor });
+          if (r3.error) return json({ error: "stock_not_saved: " + r3.error.message }, 400);
+        }
+        await audit(actor, branch, trail);
+        return json({ ok: true, products: await overlayBranch(result, branch), branch });
       }
       // Scanner stock change, all or nothing. body: { id, barcode, mode: "sale"|"count", value }
       case "scan_stock": {
         const { data, error } = await admin.rpc("scan_stock", {
-          pid: body.id, code: body.barcode, mode: body.mode === "sale" ? "sale" : "count", val: Number(body.value)
+          pid: body.id, code: body.barcode, mode: body.mode === "sale" ? "sale" : "count", val: Number(body.value), p_branch: branch
         });
-        if (error) return json({ error: error.message }, 409);
+        if (error) return json({ error: error.message, branch }, 409);
+        if (body.mode !== "sale" && data) {
+          await audit(actor, branch, [{ action: "stock.count", entity: "stock", entity_id: String(body.id),
+            summary: `${data.name}: counted ${data.previousStock} -> ${data.newStock} at ${branch} (scanner)`,
+            detail: { product: data.productName, variant: data.variantName, before: data.previousStock, after: data.newStock } }]);
+        }
         return json({ ok: true, result: data });
       }
       // ---- Cashier reads (staff only). Each returns products WITH their wholesale prices. ----
@@ -624,7 +886,7 @@ Deno.serve(async (req) => {
         for (const w of words) q = q.ilike("search_text", `%${w.replace(/[%_\\]/g, "\\$&")}%`);
         const { data, error } = await q.order("name").limit(Math.min(Number(body.limit) || 40, 80));
         if (error) return json({ error: error.message }, 400);
-        return json({ ok: true, products: await withWholesale(data ?? []) });
+        return json({ ok: true, products: await overlayBranch(await withWholesale(data ?? []), branch), branch });
       }
       // Find the product(s) holding a scanned barcode. body.code
       case "lookup_barcode": {
@@ -636,7 +898,7 @@ Deno.serve(async (req) => {
           const r = await admin.from("products").select("*").or(`barcode.eq.${code},sku.eq.${code}`).limit(3);
           data = r.data ?? [];
         }
-        return json({ ok: true, products: await withWholesale(data) });
+        return json({ ok: true, products: await overlayBranch(await withWholesale(data), branch), branch });
       }
       // Fresh copies of specific products (cart refresh, price check before a sale). body.ids
       case "get_products": {
@@ -644,13 +906,91 @@ Deno.serve(async (req) => {
         if (ids.length === 0) return json({ ok: true, products: [] });
         const { data, error } = await admin.from("products").select("*").in("id", ids);
         if (error) return json({ error: error.message }, 400);
-        return json({ ok: true, products: await withWholesale(data ?? []) });
+        return json({ ok: true, products: await overlayBranch(await withWholesale(data ?? []), branch), branch });
       }
       // Staff only: read wholesale prices (they're not public). body.ids = [...]
       case "get_wholesale": {
         const { data, error } = await admin.from("product_wholesale").select("*").in("product_id", body.ids ?? []);
         if (error) return json({ error: error.message }, 400);
         return json({ ok: true, rows: data });
+      }
+      // ---- Branches ----
+      // The branches, and which one this person works in. Employees are locked to theirs.
+      case "list_branches": {
+        const rows = await loadBranches();
+        return json({ ok: true, branches: rows, role, assigned: role === "admin" ? null : (info.branch ?? null),
+          branch: branch || (rows.find((b) => b.is_main) ?? rows[0]).id, locked: role !== "admin" });
+      }
+      // One product's stock in every branch. body: { id }
+      case "list_stock_by_branch": {
+        const id = String(body.id ?? "");
+        const [{ data: p }, { data: rows, error }] = await Promise.all([
+          admin.from("products").select("id,name,stock_count,flavors").eq("id", id).maybeSingle(),
+          admin.from("branch_stock").select("variant,branch_id,qty").eq("product_id", id),
+        ]);
+        if (error) return json({ error: error.message }, 400);
+        return json({ ok: true, product: p ? { id: p.id, name: p.name, tracked: p.stock_count !== null,
+          variants: (Array.isArray(p.flavors) ? p.flavors : []).filter((f: any) => f && isTracked(f.stock)).map((f: any) => String(variantKey(f))) } : null,
+          rows: rows ?? [] });
+      }
+      // Set one count at this branch (a recount). body: { id, variant?, value, reason? }
+      case "set_stock": {
+        const { data, error } = await admin.rpc("set_branch_stock", {
+          pid: String(body.id), vname: body.variant ?? "", p_branch: branch, val: Math.trunc(Number(body.value)),
+          actor, reason: body.reason ? String(body.reason).slice(0, 200) : null,
+        });
+        if (error) return json({ error: error.message, branch }, 409);
+        return json({ ok: true, result: data });
+      }
+      // Admin only: move stock between branches. body: { id, variant?, from, to, qty, note? }
+      case "transfer_stock": {
+        if (role !== "admin") return json({ error: "admin_only" }, 403);
+        const rows = await loadBranches();
+        const a = matchBranch(rows, body.from), b = matchBranch(rows, body.to);
+        if (!a || !b) return json({ error: "unknown_branch" }, 400);
+        const { data, error } = await admin.rpc("transfer_stock", {
+          pid: String(body.id), vname: body.variant ?? "", from_branch: a.id, to_branch: b.id,
+          q: Math.trunc(Number(body.qty)), actor, note: body.note ? String(body.note).slice(0, 200) : null,
+        });
+        if (error) return json({ error: error.message }, 409);
+        return json({ ok: true, result: data });
+      }
+      // Admin only: the numbers of each branch + a check that the totals equal the sum of the branches.
+      case "branch_overview": {
+        if (role !== "admin") return json({ error: "admin_only" }, 403);
+        const [sum, bad] = await Promise.all([admin.rpc("branch_summary"), admin.rpc("stock_reconciliation")]);
+        if (sum.error) return json({ error: sum.error.message }, 400);
+        return json({ ok: true, branches: sum.data ?? [], mismatches: bad.data ?? [], mismatchCount: (bad.data ?? []).length });
+      }
+      // Admin only: which branch an employee works in (also saved on their Firebase profile by the Accounts page).
+      case "set_staff_branch": {
+        if (role !== "admin") return json({ error: "admin_only" }, 403);
+        const target = String(body.uid ?? "");
+        const rows = await loadBranches();
+        const hit = body.branch ? matchBranch(rows, body.branch) : null;
+        if (body.branch && !hit) return json({ error: "unknown_branch" }, 400);
+        if (!target) return json({ error: "bad_request" }, 400);
+        const { error } = await admin.from("staff").update({ branch_id: hit?.id ?? null }).eq("firebase_uid", target);
+        if (error) return json({ error: error.message }, 400);
+        await audit(actor, hit?.id ?? null, [{ action: "account.branch", entity: "account", entity_id: target,
+          summary: `${body.name || target}: assigned to ${hit ? hit.short_name : "no branch (main branch)"}`, detail: { branch: hit?.id ?? null } }]);
+        return json({ ok: true });
+      }
+      // Admin only: the audit trail, newest first. body: { entity?, actorUid?, q?, from?, to?, offset?, limit? }
+      case "list_audit": {
+        if (role !== "admin") return json({ error: "admin_only" }, 403);
+        const lim = Math.min(Math.max(Number(body.limit) || 100, 1), 500);
+        const offset = Math.max(0, Number(body.offset) || 0);
+        let q = admin.from("audit_log").select("*");
+        if (body.entity) q = q.eq("entity", String(body.entity));
+        if (body.actorUid) q = q.eq("actor_uid", String(body.actorUid));
+        if (body.branch) q = q.eq("branch_id", String(body.branch));
+        if (body.from) q = q.gte("at", body.from);
+        if (body.to) q = q.lt("at", body.to);
+        if (body.q) q = q.ilike("summary", `%${String(body.q).replace(/[%_\\]/g, "\\$&").slice(0, 80)}%`);
+        const { data, error } = await q.order("at", { ascending: false }).order("id", { ascending: false }).range(offset, offset + lim - 1);
+        if (error) return json({ error: error.message }, 400);
+        return json({ ok: true, entries: data ?? [], done: (data ?? []).length < lim });
       }
       default:
         return json({ error: "unknown_action" }, 400);

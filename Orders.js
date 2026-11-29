@@ -2,11 +2,12 @@
 
 import { db, auth } from "./firebase-config.js";
 import {
-  collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, query, where, Timestamp, serverTimestamp
+  collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, query, where, Timestamp, serverTimestamp, runTransaction
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { confirmDialog } from "./ConfirmDialog.js";
+import { addAudit, setAuditActorName } from "./Audit.js?v=20261130a";
 import { renderPager, pageSlice, clampPage } from "./Pager.js?v=20261030a";
-import { restockOrder, restockUndelivered } from "./SupabaseStore.js?v=20261030i";
+import { restockOrder, restockUndelivered } from "./SupabaseStore.js?v=20261130a";
 
 const ORDERS_COLLECTION = "orders";
 
@@ -16,6 +17,7 @@ const TAB_STATUS_MAP = {
   all: null,
   pending: ["pending"],
   approved: ["approved"],
+  preparing: ["preparing"],
   ready_for_pickup: ["ready_for_pickup"],
   on_the_way: ["on_the_way"],
   delivered: ["delivered"],
@@ -25,13 +27,14 @@ const TAB_STATUS_MAP = {
 
 const STATUS_META = {
   pending: { label: "Pending", badgeClass: "order-badge--pending" },
-  approved: { label: "Approved", badgeClass: "order-badge--approved" },
+  approved: { label: "Confirmed", badgeClass: "order-badge--approved" },
+  preparing: { label: "Preparing", badgeClass: "order-badge--preparing" },
   ready_for_pickup: { label: "Ready for Pickup", badgeClass: "order-badge--ready" },
-  on_the_way: { label: "On the Way", badgeClass: "order-badge--on-the-way" },
+  on_the_way: { label: "Out for Delivery", badgeClass: "order-badge--on-the-way" },
   delivered: { label: "Delivered", badgeClass: "order-badge--delivered" },
   cancelled: { label: "Cancelled", badgeClass: "order-badge--cancelled" },
   rejected: { label: "Rejected", badgeClass: "order-badge--cancelled" },
-  undelivered: { label: "Unable to Deliver", badgeClass: "order-badge--cancelled" }
+  undelivered: { label: "Delivery Failed", badgeClass: "order-badge--cancelled" }
 };
 
 let allOrders = [];
@@ -57,6 +60,7 @@ let hasHandledTargetOrder = false;
 document.addEventListener("sidebar:ready", (event) => {
   currentRole = event.detail.role;
   currentIsDriver = Boolean(event.detail.isDriver);
+  setAuditActorName(event.detail.user?.displayName || event.detail.user?.name || event.detail.user?.email || "");
 
   if (currentIsDriver) {
     document.querySelectorAll('.order-status-card[data-status="pending"], .order-status-card[data-status="ready_for_pickup"]')
@@ -78,7 +82,7 @@ document.addEventListener("sidebar:ready", (event) => {
 const RECENT_WINDOW_DAYS = 7;
 const DRIVER_RECENT_DAYS = 2;
 const STUCK_ORDER_DAYS = 30;
-const ACTIVE_STATUSES = ["pending", "approved", "ready_for_pickup", "on_the_way"];
+const ACTIVE_STATUSES = ["pending", "approved", "preparing", "ready_for_pickup", "on_the_way"];
 let showingFullHistory = false;
 let hiddenUnfinishedCount = 0;
 let orderUnsubs = [];
@@ -123,7 +127,7 @@ function scheduleMerge() {
     orderParts.forEach((part) => part.forEach((order, id) => {
       if (!showingFullHistory) {
         const ts = order.createdAt?.toMillis?.() || 0;
-        const keep = !ts || ts >= recentCutoff || (currentIsDriver && ["approved", "on_the_way"].includes(order.status));
+        const keep = !ts || ts >= recentCutoff || (currentIsDriver && ["approved", "preparing", "on_the_way"].includes(order.status));
         if (!keep) {
           // Older than the window: hidden, but counted if it was never finished, so the button can say so.
           if (ACTIVE_STATUSES.includes(order.status)) hiddenUnfinished += 1;
@@ -149,7 +153,7 @@ function loadOrders() {
   const ordersRef = collection(db, ORDERS_COLLECTION);
 
   if (currentIsDriver) {
-    watchOrders("active", query(ordersRef, where("status", "in", ["approved", "on_the_way"])), true);
+    watchOrders("active", query(ordersRef, where("status", "in", ["approved", "preparing", "on_the_way"])), true);
     const uid = auth.currentUser?.uid;
     if (uid) {
       watchOrders("mine", query(ordersRef, where("driverUid", "==", uid), where("createdAt", ">=", daysAgoTimestamp(DRIVER_RECENT_DAYS))), false);
@@ -453,6 +457,14 @@ function isPickupOrder(order) {
   return order.fulfillmentType === "pickup";
 }
 
+// What the person sees. Stored values stay the same so reports and the app keep working;
+// a finished pickup reads "Picked Up" and a finished delivery reads "Delivered".
+function statusMeta(order) {
+  const base = STATUS_META[order.status] || { label: order.status || "Unknown", badgeClass: "order-badge--pending" };
+  if (order.status === "delivered" && isPickupOrder(order)) return { ...base, label: "Picked Up" };
+  return base;
+}
+
 function pickupBranchName(order) {
   return typeof order.pickupBranch === "string" ? order.pickupBranch.trim() : "";
 }
@@ -556,7 +568,7 @@ function buildOrderRow(order) {
   const row = document.createElement("tr");
   row.className = "inventory-row inventory-row--expandable";
 
-  const meta = STATUS_META[order.status] || { label: order.status || "Unknown", badgeClass: "order-badge--pending" };
+  const meta = statusMeta(order);
   const items = Array.isArray(order.items) ? order.items : [];
   const itemsSummary = items.length === 0
     ? "—"
@@ -678,7 +690,7 @@ function buildOrderDetailRow(order) {
       wrap.appendChild(meta);
     }
 
-    // Rider: the person who tapped "Mark On the Way".
+    // Rider: the person who tapped "Start Delivery".
     const rider = riderLabel(order);
     if (rider || ["approved", "on_the_way"].includes(order.status)) {
       const riderLine = document.createElement("p");
@@ -761,64 +773,69 @@ function buildOrderDetailRow(order) {
 function buildActionsForOrder(order) {
   const wrap = document.createElement("div");
   wrap.className = "orders-table__action-group";
-
+  const note = (text, cls) => {
+    const el = document.createElement("span");
+    el.className = cls || "orders-table__view-only";
+    el.textContent = text;
+    wrap.appendChild(el);
+  };
   const isAdminUser = currentRole === "admin";
-  if (isPickupOrder(order) && ["approved", "ready_for_pickup", "on_the_way"].includes(order.status)) {
-    if (!isAdminUser) {
-      if (!currentIsDriver) {
-        const note = document.createElement("span");
-        note.className = "orders-table__view-only";
-        note.textContent = "View only";
-        wrap.appendChild(note);
-      }
+  const status = order.status;
+  const pickup = isPickupOrder(order);
+  const myUid = auth.currentUser?.uid;
+
+  if (status === "pending") {
+    if (isAdminUser) {
+      wrap.appendChild(buildActionButton("Confirm Order", "btn-primary", () => handleApprove(order)));
+      wrap.appendChild(buildActionButton("Reject", "btn-danger-outline", () => handleReject(order)));
+    } else if (!currentIsDriver) note("View only");
+    return wrap;
+  }
+
+  if (status === "approved") {
+    if (isAdminUser) {
+      wrap.appendChild(buildActionButton("Start Preparing", "btn-primary", () => handleStartPreparing(order)));
       return wrap;
     }
-    if (order.status === "approved") {
-      wrap.appendChild(buildActionButton("Mark Ready for Pickup", "btn-primary", () => handleMarkReadyForPickup(order)));
-    } else if (order.status === "ready_for_pickup") {
-      wrap.appendChild(buildActionButton("Mark Picked Up", "btn-primary", () => handleMarkPickedUp(order)));
-    } else {
-      const note = document.createElement("span");
-      note.className = "orders-table__view-only";
-      note.textContent = "Store pickup";
-      wrap.appendChild(note);
-    }
-    return wrap;
-  }
-  const actionable = ["pending", "approved", "on_the_way"].includes(order.status);
-  const allowed = order.status === "pending" ? isAdminUser : currentIsDriver;
-
-  if (actionable && !allowed) {
-    if (!currentIsDriver) {
-      const note = document.createElement("span");
-      note.className = "orders-table__view-only";
-      note.textContent = isAdminUser ? "Rider handles delivery" : "View only";
-      wrap.appendChild(note);
-    }
+    if (!pickup && currentIsDriver) {
+      wrap.appendChild(buildActionButton("Start Delivery", "btn-outline btn-on-the-way", () => handleStartDelivery(order)));
+    } else if (!currentIsDriver) note("View only");
     return wrap;
   }
 
-  if (order.status === "pending") {
-    wrap.appendChild(buildActionButton("Approve", "btn-primary", () => handleApprove(order)));
-    wrap.appendChild(buildActionButton("Reject", "btn-danger-outline", () => handleReject(order)));
-  } else if (order.status === "approved") {
-    wrap.appendChild(buildActionButton("Mark On the Way", "btn-outline btn-on-the-way", () => handleMarkOnTheWay(order)));
-  } else if (order.status === "on_the_way") {
-    wrap.appendChild(buildActionButton("Mark Delivered", "btn-primary", () => handleMarkDelivered(order)));
-    wrap.appendChild(buildActionButton("Undeliverable", "btn-danger-outline", () => openUndeliverableModal(order)));
-  } else if (order.status === "rejected" && order.rejectReason) {
-    const rejectNote = document.createElement("span");
-    rejectNote.className = "orders-table__cancel-reason";
-    rejectNote.textContent = order.rejectReason;
-    wrap.appendChild(rejectNote);
-  } else if (order.status === "cancelled" && order.cancelReason) {
-    const reasonNote = document.createElement("span");
-    reasonNote.className = "orders-table__cancel-reason";
-    reasonNote.textContent = order.cancelReason;
-    wrap.appendChild(reasonNote);
+  if (status === "preparing") {
+    if (pickup) {
+      if (isAdminUser) wrap.appendChild(buildActionButton("Mark Ready for Pickup", "btn-primary", () => handleMarkReadyForPickup(order)));
+      else if (!currentIsDriver) note("View only");
+      return wrap;
+    }
+    if (currentIsDriver) {
+      wrap.appendChild(buildActionButton("Start Delivery", "btn-outline btn-on-the-way", () => handleStartDelivery(order)));
+    } else note(isAdminUser ? "Waiting for a rider" : "View only");
+    return wrap;
   }
+
+  if (status === "ready_for_pickup") {
+    if (isAdminUser) wrap.appendChild(buildActionButton("Mark as Picked Up", "btn-primary", () => handleMarkPickedUp(order)));
+    else if (!currentIsDriver) note("View only");
+    return wrap;
+  }
+
+  if (status === "on_the_way") {
+    if (currentIsDriver && order.driverUid === myUid) {
+      wrap.appendChild(buildActionButton("Mark Delivered", "btn-primary", () => handleMarkDelivered(order)));
+      wrap.appendChild(buildActionButton("Undeliverable", "btn-danger-outline", () => openUndeliverableModal(order)));
+    } else if (order.driverName || order.driverEmail) {
+      note(`Taken by ${order.driverName || order.driverEmail}`);
+    } else if (!currentIsDriver) {
+      note(isAdminUser ? "Rider handles delivery" : "View only");
+    }
+    return wrap;
+  }
+
+  if (status === "rejected" && order.rejectReason) note(order.rejectReason, "orders-table__cancel-reason");
+  else if (status === "cancelled" && order.cancelReason) note(order.cancelReason, "orders-table__cancel-reason");
   // delivered / rejected / undelivered: no actions, view-only.
-
   return wrap;
 }
 
@@ -834,16 +851,88 @@ function buildActionButton(label, className, onClick) {
   return btn;
 }
 
+// ---- Status changes -----------------------------------------------
+// Every change runs as ONE atomic write that (1) re-reads the order, (2) refuses if someone else already moved it,
+// and (3) writes the audit record in the same step. Two people acting on the same order can never both succeed.
+class StaleOrderError extends Error {
+  constructor(message, code) { super(message); this.code = code || "stale"; }
+}
+
+function labelForStored(cur) { return statusMeta({ ...cur, fulfillmentType: cur.fulfillmentType }).label; }
+
+async function transitionOrder(order, allowedFrom, makePatch, makeAudit) {
+  const ref = doc(db, ORDERS_COLLECTION, order.id);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) throw new StaleOrderError("This order no longer exists.");
+    const cur = snap.data();
+    if (!allowedFrom.includes(cur.status)) {
+      const who = cur.driverName || cur.driverEmail;
+      throw new StaleOrderError(
+        cur.status === "on_the_way" && who
+          ? `This delivery was already taken by ${who}.`
+          : `This order is now "${labelForStored(cur)}" - someone else already updated it.`,
+        cur.status === "on_the_way" ? "taken" : "stale"
+      );
+    }
+    tx.update(ref, makePatch(cur));
+    addAudit(tx, makeAudit(cur));
+    return cur;
+  });
+}
+
+async function runAction(order, work) {
+  try {
+    await work();
+  } catch (error) {
+    if (error instanceof StaleOrderError) {
+      await confirmDialog(error.message, { title: error.code === "taken" ? "Already taken" : "Already updated", confirmLabel: "OK" });
+      document.querySelector('.confirm-overlay [data-action="cancel"]')?.remove();
+    } else {
+      console.error("Couldn't update the order:", error);
+      await confirmDialog(
+        error?.code === "permission-denied"
+          ? "That change isn't allowed for this order right now. The page will refresh."
+          : "Something went wrong. Please try again.",
+        { title: "Couldn't update the order", confirmLabel: "OK" }
+      );
+    }
+  }
+  await reloadAfterAction();
+}
+
+const orderTarget = (order) => `#${shortOrderId(order.id)}`;
+const auditBase = (order, action, from, to, summary, extra) => ({
+  action, targetType: "order", target: order.id, from, to,
+  branch: pickupBranchName(order) || order.deliveryBranch || null,
+  summary: `${summary} (${orderTarget(order)}${order.customerName ? `, ${order.customerName}` : ""})`,
+  ...(extra || {})
+});
+
 async function handleApprove(order) {
   const confirmed = await confirmDialog(
-    `Approve order #${shortOrderId(order.id)} from ${order.customerName || "this customer"}?`,
-    { title: "Approve order?", confirmLabel: "Approve" }
+    `Confirm order #${shortOrderId(order.id)} from ${order.customerName || "this customer"}?`,
+    { title: "Confirm order?", confirmLabel: "Confirm" }
   );
   if (!confirmed) return;
+  await runAction(order, async () => {
+    await transitionOrder(order, ["pending"], () => ({ status: "approved" }),
+      (cur) => auditBase(order, "order.confirmed", cur.status, "approved", "Order confirmed"));
+    sendOrderNotification(order, "Order Confirmed", `Your order #${shortOrderId(order.id)} has been confirmed!`);
+  });
+}
 
-  await updateDoc(doc(db, ORDERS_COLLECTION, order.id), { status: "approved" });
-  sendOrderNotification(order, "Order Approved", `Your order #${shortOrderId(order.id)} has been approved!`);
-  await reloadAfterAction();
+async function handleStartPreparing(order) {
+  const confirmed = await confirmDialog(
+    `Start preparing order #${shortOrderId(order.id)}? The customer will be told it is being prepared.`,
+    { title: "Start preparing?", confirmLabel: "Start Preparing" }
+  );
+  if (!confirmed) return;
+  await runAction(order, async () => {
+    await transitionOrder(order, ["approved"], () => ({ status: "preparing", preparingAt: serverTimestamp() }),
+      (cur) => auditBase(order, "order.preparing", cur.status, "preparing", "Order set to Preparing"));
+    sendOrderNotification(order, "Order Being Prepared", `Your order #${shortOrderId(order.id)} is being prepared.`);
+  });
 }
 
 // ---- Ready-made reasons (with "Other" for anything else) ----
@@ -932,7 +1021,8 @@ async function handleConfirmReject() {
   confirmBtn.textContent = "Rejecting...";
   let stockNote = "";
   try {
-    await updateDoc(doc(db, ORDERS_COLLECTION, order.id), { status: "rejected", rejectReason: reason });
+    await transitionOrder(order, ["pending"], () => ({ status: "rejected", rejectReason: reason }),
+      (cur) => auditBase(order, "order.rejected", cur.status, "rejected", `Order rejected: ${reason}`));
     sendOrderNotification(order, "Order Rejected", `Your order #${shortOrderId(order.id)} was rejected. Reason: ${reason}`);
 
     if (order.userId) {
@@ -949,7 +1039,7 @@ async function handleConfirmReject() {
     await reloadAfterAction();
   } catch (error) {
     console.error("Couldn't reject order:", error);
-    statusEl.textContent = "Something went wrong. Please try again.";
+    statusEl.textContent = error instanceof StaleOrderError ? error.message : "Something went wrong. Please try again.";
     statusEl.dataset.kind = "error";
     statusEl.hidden = false;
   } finally {
@@ -985,7 +1075,8 @@ async function currentDriverStamp() {
 
 const LOCATIONS_COLLECTION = "driverLocations";
 const SHARE_INTERVAL_MS = 30000; // each location update is a database write, and every open viewer reads it
-const STALE_AFTER_MS = 2 * 60 * 1000;
+const LIVE_WITHIN_MS = 70 * 1000; // one 30 s send plus delivery slack
+const STALE_AFTER_MS = 3 * 60 * 1000;
 let locationWarmedUp = false;
 const riderLocations = new Map(); // orderId -> live location doc (admin/staff side)
 
@@ -1077,12 +1168,50 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && geoWatchId !== null) requestWakeLock();
 });
 
+// Location sharing, in one place:
+//  - the phone's GPS keeps `latestPos` fresh (watchPosition);
+//  - ONE timer sends it every SHARE_INTERVAL_MS (30 s), so the interval is exact and not tied to GPS callbacks;
+//  - while the phone is offline nothing is sent (no stale queue); when the connection returns, the newest
+//    position is sent at once, and the admin page shows "Delayed" / "Connection lost" in the meantime.
+// `window.__locationSends` keeps the send times so the 30-second interval can be shown to anyone who asks.
+let heartbeatTimer = null;
+let lastSentOk = 0;
+let sendSeq = 0;
+window.__locationSends = window.__locationSends || [];
+
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+function shareLabel() {
+  const n = myActiveDeliveries().length;
+  const base = `Sharing your location for ${n} deliver${n === 1 ? "y" : "ies"}. Keep this page open and the screen on.`;
+  return lastSentOk ? `${base} Last sent ${clock(lastSentOk)} (every ${SHARE_INTERVAL_MS / 1000} s).` : base;
+}
+function refreshShareBar() {
+  if (geoWatchId === null) return;
+  if (navigator.onLine === false) {
+    showShareBar(`No internet. Your location is not being sent${lastSentOk ? ` (last sent ${clock(lastSentOk)})` : ""}. It will resume by itself when you are back online.`, "warn");
+  } else showShareBar(shareLabel(), "ok");
+}
+function heartbeat() {
+  if (geoWatchId === null) return;
+  if (navigator.onLine === false) { refreshShareBar(); return; }
+  if (!latestPos) { readPosition(8000).then((p) => { if (p) { latestPos = p; writeLiveLocations(true); } }); return; }
+  writeLiveLocations(true);
+}
+window.addEventListener("online", () => { if (geoWatchId !== null) { heartbeat(); refreshShareBar(); } });
+window.addEventListener("offline", () => refreshShareBar());
+
 function writeLiveLocations(force) {
   const uid = auth.currentUser?.uid;
   if (!uid || !latestPos) return;
   if (!force && Date.now() - lastWriteAt < SHARE_INTERVAL_MS) return;
+  if (navigator.onLine === false) { refreshShareBar(); return; }
   lastWriteAt = Date.now();
-  myActiveDeliveries().forEach((order) => {
+  sendSeq += 1;
+  const sentAt = Date.now();
+  const deliveries = myActiveDeliveries();
+  window.__locationSends.push({ seq: sendSeq, at: new Date(sentAt).toISOString(), orders: deliveries.length });
+  if (window.__locationSends.length > 200) window.__locationSends.shift();
+  deliveries.forEach((order) => {
     setDoc(doc(db, LOCATIONS_COLLECTION, order.id), {
       orderId: order.id,
       driverUid: uid,
@@ -1090,8 +1219,10 @@ function writeLiveLocations(force) {
       lng: latestPos.lng,
       accuracy: latestPos.accuracy,
       hiddenFrom: [...hiddenFromUids].slice(0, 40),
+      seq: sendSeq,
       updatedAt: serverTimestamp()
-    }).catch((error) => console.error("Couldn't share location:", error));
+    }).then(() => { lastSentOk = sentAt; refreshShareBar(); })
+      .catch((error) => { console.error("Couldn't share location:", error); refreshShareBar(); });
   });
 }
 
@@ -1105,9 +1236,10 @@ function startLocationWatch(count) {
   showShareBar(label, "ok");
   geoWatchId = navigator.geolocation.watchPosition(
     (pos) => {
+      const first = !latestPos;
       latestPos = positionToPlain(pos);
-      writeLiveLocations(false);
-      showShareBar(`Sharing your location for ${myActiveDeliveries().length || count} deliver${(myActiveDeliveries().length || count) === 1 ? "y" : "ies"}. Keep this page open and the screen on.`, "ok");
+      if (first) writeLiveLocations(true); // the timer sends from then on
+      refreshShareBar();
     },
     (error) => {
       if (error.code === 1) {
@@ -1117,9 +1249,12 @@ function startLocationWatch(count) {
     { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 }
   );
   requestWakeLock();
+  if (!heartbeatTimer) heartbeatTimer = setInterval(heartbeat, SHARE_INTERVAL_MS);
 }
 
 function stopLocationWatch() {
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  lastSentOk = 0;
   if (geoWatchId !== null) navigator.geolocation.clearWatch(geoWatchId);
   geoWatchId = null;
   latestPos = null;
@@ -1240,6 +1375,8 @@ function showTrackMap(box, from, to) {
     : `https://maps.google.com/maps?q=${from.lat},${from.lng}&output=embed`;
 }
 
+// Rider signal, from how old the last update is (riders send every 30 s):
+//   up to ~70 s  -> Live          70 s to 3 min -> Delayed          over 3 min -> Connection lost (last known position)
 function renderTrackAge(box) {
   const note = box.querySelector(".track-note");
   const ts = Number(box.dataset.ts);
@@ -1247,11 +1384,12 @@ function renderTrackAge(box) {
   const ms = Math.max(0, Date.now() - ts);
   const secs = Math.round(ms / 1000);
   const ago = secs < 60 ? `${secs} s ago` : `${Math.round(secs / 60)} min ago`;
-  const stale = ms > STALE_AFTER_MS;
-  note.textContent = stale
-    ? `Last seen ${ago}. The rider may have left the page or lost signal.`
-    : `Updated ${ago}`;
-  note.classList.toggle("is-stale", stale);
+  const state = ms <= LIVE_WITHIN_MS ? "live" : ms <= STALE_AFTER_MS ? "delayed" : "lost";
+  note.textContent = state === "live" ? `Live \u00b7 updated ${ago}`
+    : state === "delayed" ? `Delayed \u00b7 last update ${ago}. The rider's signal may be weak.`
+    : `Connection lost \u00b7 last known position from ${ago}. Showing where the rider was last seen.`;
+  note.classList.toggle("is-stale", state !== "live");
+  note.classList.toggle("is-lost", state === "lost");
 }
 
 function buildRiderTrack(order) {
@@ -1310,7 +1448,7 @@ function fillRiderTrack(box, order) {
   if (end) {
     parts.push(`${order.status === "delivered" ? "Delivered" : "Marked undeliverable"} here: ${formatDistance(cust ? distanceMeters(end, cust) : 0)}${cust ? " from the customer's pin" : ""}`.replace(/: 0 m$/, ""));
   }
-  if (start) parts.push("Set off from the point where \"On the Way\" was tapped.");
+  if (start) parts.push("Set off from the point where \"Start Delivery\" was tapped.");
   note.textContent = parts.join(" ");
   showTrackMap(box, start || end, start && end ? end : null);
   if (!link) { link = document.createElement("a"); link.className = "order-detail__map-link track-link"; link.target = "_blank"; link.rel = "noopener noreferrer"; box.appendChild(link); }
@@ -1360,21 +1498,32 @@ function showKeepOpenNotice() {
   document.querySelector('.confirm-overlay [data-action="cancel"]')?.remove();
 }
 
-async function handleMarkOnTheWay(order) {
+let claimInFlight = false;
+async function handleStartDelivery(order) {
+  if (claimInFlight) return; // a double tap must not send two claims
   const confirmed = await confirmDialog(
-    `Mark order #${shortOrderId(order.id)} as on the way?`,
-    { title: "Mark on the way?", confirmLabel: "Confirm" }
+    `Start delivering order #${shortOrderId(order.id)}? It will be assigned to you and no other rider can take it.`,
+    { title: "Start delivery?", confirmLabel: "Start Delivery" }
   );
   if (!confirmed) return;
-
-  await updateDoc(doc(db, ORDERS_COLLECTION, order.id), {
-    status: "on_the_way",
-    ...(await currentDriverStamp()),
-    ...(await locationField("onTheWayLocation"))
-  });
-  sendOrderNotification(order, "Order On The Way", `Your order #${shortOrderId(order.id)} is on its way!`);
-  if (currentIsDriver) showKeepOpenNotice();
-  await reloadAfterAction();
+  claimInFlight = true;
+  try {
+    const stamp = await currentDriverStamp();
+    const where = await locationField("onTheWayLocation");
+    await runAction(order, async () => {
+      const uid = auth.currentUser?.uid;
+      await transitionOrder(order, ["approved", "preparing"],
+        (cur) => {
+          if (cur.driverUid && cur.driverUid !== uid) throw new StaleOrderError(`This delivery was already taken by ${cur.driverName || cur.driverEmail || "another rider"}.`, "taken");
+          return { status: "on_the_way", ...stamp, ...where };
+        },
+        (cur) => auditBase(order, "order.out_for_delivery", cur.status, "on_the_way", `Rider ${stamp.driverName || stamp.driverEmail || ""} took the delivery`.trim()));
+      sendOrderNotification(order, "Out for Delivery", `Your order #${shortOrderId(order.id)} is out for delivery!`);
+      if (currentIsDriver) showKeepOpenNotice();
+    });
+  } finally {
+    claimInFlight = false;
+  }
 }
 
 async function handleMarkDelivered(order) {
@@ -1383,16 +1532,19 @@ async function handleMarkDelivered(order) {
     { title: "Is the delivery paid?", confirmLabel: "Yes, Paid" }
   );
   if (!isPaid) return;
-
-  await updateDoc(doc(db, ORDERS_COLLECTION, order.id), {
-    status: "delivered",
-    isPaid: true,
-    // Orders already stamped when they went "on the way" keep that driver.
-    ...(order.driverUid ? {} : await currentDriverStamp()),
-    ...(await locationField("deliveredLocation"))
+  const where = await locationField("deliveredLocation");
+  const stamp = await currentDriverStamp();
+  await runAction(order, async () => {
+    await transitionOrder(order, ["on_the_way"],
+      (cur) => ({
+        status: "delivered",
+        isPaid: true,
+        ...(cur.driverUid ? {} : stamp),
+        ...where
+      }),
+      (cur) => auditBase(order, "order.delivered", cur.status, "delivered", "Order delivered and paid"));
+    sendOrderNotification(order, "Order Delivered", `Your order #${shortOrderId(order.id)} has been delivered. Thank you!`);
   });
-  sendOrderNotification(order, "Order Delivered", `Your order #${shortOrderId(order.id)} has been delivered. Thank you!`);
-  await reloadAfterAction();
 }
 
 // ---- Store pickup (admin only; see firestore.rules) ----------------
@@ -1403,33 +1555,25 @@ async function handleMarkReadyForPickup(order) {
     { title: "Ready for pickup?", confirmLabel: "Yes, Ready" }
   );
   if (!confirmed) return;
-
-  await updateDoc(doc(db, ORDERS_COLLECTION, order.id), {
-    status: "ready_for_pickup",
-    readyForPickupAt: serverTimestamp()
+  await runAction(order, async () => {
+    await transitionOrder(order, ["approved", "preparing"], () => ({ status: "ready_for_pickup", readyForPickupAt: serverTimestamp() }),
+      (cur) => auditBase(order, "order.ready_for_pickup", cur.status, "ready_for_pickup", "Order ready for pickup"));
+    sendOrderNotification(order, "Ready for Pickup", `Your order #${shortOrderId(order.id)} is ready for pickup${branch ? ` at ${branch}` : ""}!`);
   });
-  sendOrderNotification(
-    order,
-    "Ready for Pickup",
-    `Your order #${shortOrderId(order.id)} is ready for pickup${branch ? ` at ${branch}` : ""}!`
-  );
-  await reloadAfterAction();
 }
 
 async function handleMarkPickedUp(order) {
   const confirmed = await confirmDialog(
     `Confirm that ${order.customerName || "the customer"} picked up order #${shortOrderId(order.id)} and has paid.`,
-    { title: "Order picked up?", confirmLabel: "Yes, Picked Up" }
+    { title: "Mark as picked up?", confirmLabel: "Confirm Pickup" }
   );
   if (!confirmed) return;
-
-  await updateDoc(doc(db, ORDERS_COLLECTION, order.id), {
-    status: "delivered", // the completed state every report already counts
-    isPaid: true,
-    pickedUpAt: serverTimestamp()
+  await runAction(order, async () => {
+    await transitionOrder(order, ["ready_for_pickup"],
+      () => ({ status: "delivered", /* the completed state every report already counts */ isPaid: true, pickedUpAt: serverTimestamp() }),
+      (cur) => auditBase(order, "order.picked_up", cur.status, "delivered", "Order picked up and paid"));
+    sendOrderNotification(order, "Order Picked Up", `Your order #${shortOrderId(order.id)} was picked up. Thank you!`);
   });
-  sendOrderNotification(order, "Order Picked Up", `Your order #${shortOrderId(order.id)} was picked up. Thank you!`);
-  await reloadAfterAction();
 }
 
 function openUndeliverableModal(order) {
@@ -1472,12 +1616,11 @@ async function handleConfirmUndeliverable() {
 
   try {
     const affectedOrder = allOrders.find((o) => o.id === pendingUndeliverableOrderId);
-    await updateDoc(doc(db, ORDERS_COLLECTION, pendingUndeliverableOrderId), {
-      status: "undelivered",
-      deliveryIssueReason: reason,
-      ...(affectedOrder?.driverUid ? {} : await currentDriverStamp()),
-      ...(await locationField("deliveredLocation"))
-    });
+    const issueStamp = affectedOrder?.driverUid ? {} : await currentDriverStamp();
+    const issueWhere = await locationField("deliveredLocation");
+    await transitionOrder(affectedOrder || { id: pendingUndeliverableOrderId }, ["on_the_way"],
+      () => ({ status: "undelivered", deliveryIssueReason: reason, ...issueStamp, ...issueWhere }),
+      (cur) => auditBase(affectedOrder || { id: pendingUndeliverableOrderId }, "order.delivery_failed", cur.status, "undelivered", `Delivery failed: ${reason}`));
     if (affectedOrder) {
       sendOrderNotification(affectedOrder, "Delivery Issue", `There was a delivery issue with your order #${shortOrderId(affectedOrder.id)}: ${reason}`);
     }
@@ -1496,7 +1639,7 @@ async function handleConfirmUndeliverable() {
     await reloadAfterAction();
   } catch (error) {
     console.error("Couldn't mark order undeliverable:", error);
-    statusEl.textContent = "Something went wrong. Please try again.";
+    statusEl.textContent = error instanceof StaleOrderError ? error.message : "Something went wrong. Please try again.";
     statusEl.dataset.kind = "error";
     statusEl.hidden = false;
   } finally {

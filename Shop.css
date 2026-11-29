@@ -238,3 +238,28 @@ input[type=checkbox],input[type=radio]{accent-color:var(--brand)}
 .calc em.calc__reg{background:#eceeed;color:#5b6a60}
 .calc__row{align-items:start}
 @media(max-width:760px){.calc__head,.calc__row{grid-template-columns:minmax(0,1fr) auto auto;gap:4px 10px}}
+
+/* Retail vs wholesale */
+.pill--preparing{background:#ede9fe;color:#5b21b6}
+.pill--undelivered{background:var(--danger-l);color:var(--danger)}
+.pcards{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:12px 0 6px}
+.pcards--one{grid-template-columns:1fr}
+.pcard{display:flex;flex-direction:column;gap:3px;padding:12px;border:2px solid var(--line);border-radius:12px;background:#fff}
+.pcard.is-on{border-color:var(--brand);background:var(--brand-l)}
+.pcard__tag{font-size:.72rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.pcard.is-on .pcard__tag{color:var(--brand)}
+.pcard__price{font-size:1.25rem}.pcard__price small{font-size:.75rem;font-weight:500;color:var(--muted)}
+.pcard__line{font-size:.82rem;color:var(--muted)}
+.pcard__save{font-size:.82rem;font-weight:700;color:var(--brand)}
+.pcards__note{font-size:.82rem;color:var(--muted);margin:4px 0 10px}
+/* Order steps */
+.flow{display:flex;gap:6px;list-style:none;padding:0;margin:0 0 16px;font-size:.78rem}
+.flow li{flex:1;text-align:center;padding:7px 4px;border-radius:8px;background:#eee;color:var(--muted);font-weight:600}
+.flow li.is-done{background:var(--brand-l);color:var(--brand)}
+.flow li.is-now{background:var(--brand);color:#fff}
+.review{margin:0;padding:0;list-style:none;font-size:.92rem}
+.review li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed var(--line)}
+.review li:last-child{border:0}
+.avail-warn{color:var(--danger);font-size:.85rem;margin:6px 0 0}
+.avail-ok{color:var(--brand);font-size:.85rem;margin:6px 0 0}
+@media (max-width:420px){.pcards{grid-template-columns:1fr}}

@@ -5,7 +5,7 @@ import {
   collection, query, where, getDocs, doc, getDoc, Timestamp
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import * as SB from "./SupabaseStore.js?v=20261029c";
+import * as SB from "./SupabaseStore.js?v=20261130a";
 import { renderPager, pageSlice, clampPage } from "./Pager.js?v=20261030a";
 
 const ORDERS_COLLECTION = "orders";
@@ -167,7 +167,7 @@ async function fetchOnlineSales(start, end) {
 async function fetchInPersonSales(start, end) {
   let docs;
   if (SUPABASE_ENABLED) {
-    docs = (await SB.listMovements({ type: "sale", from: start, to: end })).map((d) => ({ id: d.id, data: () => d }));
+    docs = (await SB.listMovements({ type: "sale", from: start, to: end, allBranches: true })).map((d) => ({ id: d.id, data: () => d }));
   } else {
     const q = query(
       collection(db, STOCK_MOVEMENTS_COLLECTION),
@@ -199,7 +199,7 @@ async function fetchInPersonSales(start, end) {
 async function fetchPosSales(start, end) {
   let docs;
   if (SUPABASE_ENABLED) {
-    docs = (await SB.listSales(start, end)).map((d) => ({ id: d.id, data: () => d }));
+    docs = (await SB.listSales(start, end, { allBranches: true })).map((d) => ({ id: d.id, data: () => d }));
   } else {
     const q = query(
       collection(db, POS_SALES_COLLECTION),
@@ -292,13 +292,13 @@ function render(container, combined, rangeLabel) {
       </div>
       <div class="panel forecast-stat-card">
         <span class="forecast-stat-card__value">${inPersonCount}</span>
-        <span class="forecast-stat-card__label">In-Person Sales</span>
+        <span class="forecast-stat-card__label">In-Store Sales</span>
       </div>
     </div>
 
     <div class="panel">
       <h3 class="panel__title">Sales — ${escapeHtmlSales(rangeLabel)}</h3>
-      ${hasEstimated ? `<p class="sales-estimate-note">Some in-person sales shown below are from before exact prices were tracked per sale — those are estimated using each product's current price, and marked "(estimated)".</p>` : ""}
+      ${hasEstimated ? `<p class="sales-estimate-note">Some in-store sales shown below are from before exact prices were tracked per sale — those are estimated using each product's current price, and marked "(estimated)".</p>` : ""}
       ${combined.length === 0 ? `<p class="notif-list__empty">No sales recorded for this period.</p>` : buildSalesTable(pageSlice(combined, salesPage, salesPerPage))}
       <div id="sales-pager" class="pager"></div>
     </div>
@@ -338,7 +338,7 @@ function buildSalesTable(combined) {
       return `
         <tr>
           <td>${time}</td>
-          <td><span class="role-pill role-pill--employee">In-Person</span></td>
+          <td><span class="role-pill role-pill--employee">In-Store Purchase</span></td>
           <td>POS ${escapeHtmlSales(sale.receiptNo)} — ${sale.itemCount} item${sale.itemCount === 1 ? "" : "s"} · ${sale.paymentMethod} — by ${escapeHtmlSales(sale.performedByEmail)}</td>
           <td style="text-align:right;">${sale.revenue != null ? `₱${sale.revenue.toFixed(2)}` : "—"}${sale.refundedTotal > 0 ? `<br><small>${sale.refundStatus === "full" ? "voided / refunded" : "after"} −₱${sale.refundedTotal.toFixed(2)} refund${sale.refundStatus === "full" ? "" : ` (was ₱${sale.grossTotal.toFixed(2)})`}</small>` : ""}</td>
           <td></td>
@@ -353,7 +353,7 @@ function buildSalesTable(combined) {
     return `
       <tr>
         <td>${time}</td>
-        <td><span class="role-pill role-pill--employee">In-Person</span></td>
+        <td><span class="role-pill role-pill--employee">In-Store Purchase</span></td>
         <td>${escapeHtmlSales(sale.productName)} × ${sale.unitsSold} — by ${escapeHtmlSales(sale.performedByEmail)}</td>
         <td style="text-align:right;">${revenueLabel}</td>
         <td></td>

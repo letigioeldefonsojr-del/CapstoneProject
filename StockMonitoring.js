@@ -9,7 +9,7 @@ import { SALES_DAILY_COLLECTION, dayKey, dayKeyToMillis } from "./SalesDaily.js?
 import { kMeansCluster, normalizeFeatures } from "./KMeans.js";
 import { sendPromotionPushes } from "./PromotionPush.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import * as SB from "./SupabaseStore.js?v=20261106a";
+import * as SB from "./SupabaseStore.js?v=20261130a";
 import { getWorstAlertDetail } from "./StockAlerts.js";
 
 const STOCK_MOVEMENTS_COLLECTION = "stockMovements";

@@ -5,7 +5,7 @@ import {
   collection, query, where, getDocs, Timestamp
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import * as SB from "./SupabaseStore.js?v=20261029c";
+import * as SB from "./SupabaseStore.js?v=20261130a";
 
 const THIS_YEAR = () => new Date().getFullYear();
 function periodOptions() {
@@ -53,7 +53,7 @@ async function load() {
       : query(collection(db, "orders"), where("status", "==", "delivered"));
     let posDocs;
     if (SUPABASE_ENABLED) {
-      const list = await SB.listSales(since ? since.toDate() : null, until ? until.toDate() : null);
+      const list = await SB.listSales(since ? since.toDate() : null, until ? until.toDate() : null, { allBranches: true });
       posDocs = list.map((d) => ({ data: () => d }));
     } else {
       const posQ = since

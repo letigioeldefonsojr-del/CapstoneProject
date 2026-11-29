@@ -3668,3 +3668,48 @@ body.has-share-bar .scroll-to-top-btn { bottom: 84px; z-index: 85; }
 #pos-edit-size-box{flex-direction:row;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;padding:8px 8px 8px 14px;border:1px solid var(--border);border-radius:14px;background:#f6f7f5}
 #pos-edit-size-box .pos-edit-label{margin:0;flex:1;font-size:13px;line-height:1.25}
 #pos-edit-size{width:84px;flex:0 0 84px;font-size:18px;padding:8px;border-radius:10px}
+
+/* Branch chip in the sidebar + audit page + branch tools (20261130a) */
+.branch-chip{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 14px 6px;padding:8px 12px;border:1px solid var(--border,#e3e6e1);border-radius:12px;background:#f6f8f5;font-size:13px}
+.branch-chip__label{color:var(--muted,#6b7a70);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.branch-chip__value{font-weight:700;color:var(--ink,#1c2a22);text-align:right}
+.branch-chip__select{flex:1;min-width:0;max-width:140px;padding:5px 8px;border:1px solid var(--border,#d8ddd6);border-radius:8px;background:#fff;font:inherit;font-weight:700;color:var(--ink,#1c2a22);cursor:pointer}
+.branch-chip.is-unassigned .branch-chip__value::after{content:" *";color:#b3772a}
+.sidebar.is-collapsed .branch-chip{display:none}
+
+/* Rider signal states + order status badge */
+.order-detail__track .track-note.is-lost { color: #b91c1c; }
+.order-badge--preparing { background: #ede9fe; color: #5b21b6; }
+
+.account-branch { margin-top: 6px; }
+.account-branch__select { font: inherit; font-size: 12px; padding: 3px 6px; border: 1px solid var(--border, #d6dde0); border-radius: 6px; background: #fff; max-width: 170px; }
+
+/* Audit log page */
+.audit-panel { padding: 20px; }
+.audit-title { margin: 0 0 4px; font-size: 20px; }
+.audit-sub { margin: 0 0 14px; color: #5b6b73; font-size: 13px; }
+.audit-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.audit-filters select, .audit-filters input { font: inherit; font-size: 13px; padding: 7px 10px; border: 1px solid #d6dde0; border-radius: 8px; background: #fff; }
+.audit-filters input[type="search"] { flex: 1 1 220px; min-width: 180px; }
+.audit-table-wrap { overflow-x: auto; }
+.audit-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.audit-table th { text-align: left; padding: 8px 10px; border-bottom: 2px solid #e3e8ea; white-space: nowrap; }
+.audit-table td { padding: 8px 10px; border-bottom: 1px solid #eef1f2; vertical-align: top; }
+.audit-table td:first-child { white-space: nowrap; color: #5b6b73; }
+.audit-role { display: inline-block; margin-left: 4px; padding: 0 6px; font-size: 11px; border-radius: 999px; background: #eef3f4; color: #4a5a62; }
+.audit-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; color: #5b6b73; font-size: 13px; }
+
+/* Branch stock window */
+.bs-body { max-height: 70vh; overflow-y: auto; }
+.bs-h { margin: 16px 0 8px; font-size: 15px; }
+.bs-search { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid #d6dde0; border-radius: 8px; }
+.bs-results { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.bs-pick { font: inherit; font-size: 13px; padding: 5px 10px; border: 1px solid #d6dde0; border-radius: 999px; background: #fff; cursor: pointer; }
+.bs-pick:hover { background: #eef6f4; }
+.bs-qty { width: 76px; font: inherit; padding: 4px 6px; border: 1px solid #d6dde0; border-radius: 6px; }
+.bs-actions { white-space: nowrap; }
+.bs-warn { color: #b45309; font-weight: 600; font-size: 13px; }
+.bs-ok { color: #1a7a6e; font-weight: 600; font-size: 13px; }
+.bs-note, .bs-none { color: #5b6b73; font-size: 12.5px; }
+.bs-form label { display: block; margin: 10px 0; font-size: 13px; }
+.bs-form select, .bs-form input { display: block; width: 100%; margin-top: 4px; font: inherit; padding: 7px 9px; border: 1px solid #d6dde0; border-radius: 8px; }

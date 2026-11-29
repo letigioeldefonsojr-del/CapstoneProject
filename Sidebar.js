@@ -5,7 +5,8 @@ import { onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/
 import { doc, getDoc, collection, query, where, orderBy, limit, onSnapshot, getCountFromServer, Timestamp, enableNetwork, disableNetwork } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { getWorstAlertDetail } from "./StockAlerts.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import { stockSummary, listNotifications } from "./SupabaseStore.js?v=20261029c";
+import { stockSummary, listNotifications, listBranches } from "./SupabaseStore.js?v=20261130a";
+import { BRANCHES, activeBranchId, branchLabel, chooseBranch, rememberBranchInfo, savedBranchInfo } from "./Branch.js?v=20261130a";
 import { getPreferences } from "./NotificationPreferences.js";
 import { getReadSet, getClearedSet, loadReadStatus } from "./ReadStatus.js";
 import { promptDeleteAccount } from "./DeleteAccount.js?v=20261109b";
@@ -35,6 +36,75 @@ function injectCashierNav() {
   if (ordersLink) nav.insertBefore(link, ordersLink); else nav.appendChild(link);
 }
 injectCashierNav();
+
+// Admin only: the audit trail page (who changed what). Added here so every page gets it without editing each one.
+function injectAuditNav() {
+  const nav = document.querySelector(".sidebar__nav");
+  if (!nav || nav.querySelector('a[href="AuditLog"]')) return;
+  const link = document.createElement("a");
+  link.href = "AuditLog";
+  link.className = "nav-item";
+  link.id = "audit-nav-link";
+  link.innerHTML = `
+    <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <path d="M12 3L19.5 6V11.5C19.5 16 16.4 19.6 12 21C7.6 19.6 4.5 16 4.5 11.5V6L12 3Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+      <path d="M8.8 12.2L11 14.4L15.4 9.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span class="nav-item__label">Audit Log</span>`;
+  nav.appendChild(link);
+}
+
+// Which branch this person works in. Admins can switch (every stock number on the page then belongs to that
+// branch); an employee sees the branch an admin assigned and cannot change it.
+async function renderBranchChip(role, user) {
+  if (!SUPABASE_ENABLED || document.getElementById("branch-chip")) return;
+  const top = document.querySelector(".sidebar__top");
+  if (!top) return;
+  const chip = document.createElement("div");
+  chip.className = "branch-chip";
+  chip.id = "branch-chip";
+  const label = document.createElement("span");
+  label.className = "branch-chip__label";
+  label.textContent = "Branch";
+  const value = document.createElement("span");
+  value.className = "branch-chip__value";
+  value.textContent = branchLabel(activeBranchId());
+  chip.append(label, value);
+  top.insertAdjacentElement("afterend", chip);
+
+  if (role === "admin") {
+    const select = document.createElement("select");
+    select.className = "branch-chip__select";
+    select.setAttribute("aria-label", "Branch whose stock you are working on");
+    BRANCHES.forEach((b) => {
+      const o = document.createElement("option");
+      o.value = b.id; o.textContent = b.short;
+      select.appendChild(o);
+    });
+    select.value = activeBranchId();
+    select.addEventListener("change", () => chooseBranch(select.value));
+    value.replaceWith(select);
+    return;
+  }
+
+  try {
+    let info = savedBranchInfo();
+    if (!info || info.uid !== user.uid || Date.now() - info.at > 10 * 60 * 1000) {
+      const r = await listBranches();
+      info = { uid: user.uid, branch: r.branch, assigned: r.assigned, locked: true, at: Date.now() };
+      rememberBranchInfo(info);
+    }
+    value.textContent = branchLabel(info.branch);
+    if (!info.assigned) {
+      chip.classList.add("is-unassigned");
+      chip.title = "An admin has not assigned you to a branch yet, so you work in the main branch.";
+    } else {
+      chip.title = "Your branch is set by an admin.";
+    }
+  } catch (error) {
+    console.error("Couldn't check the branch:", error);
+  }
+}
 
 const EMPLOYEE_COLLECTION = "employees";
 const EMPLOYEE_NAME_FIELD = "firstName";
@@ -102,6 +172,7 @@ async function initSidebar(user) {
   }
 
   renderIdentity(role, user);
+  if (!isDriver) renderBranchChip(role, user);
   if (isDriver) {
     const badge = document.getElementById("role-badge");
     if (badge) badge.textContent = "rider";
@@ -171,6 +242,7 @@ function applyRoleRestrictedNavItems(role) {
   if (accountsLink) accountsLink.hidden = false;
   const salesLink = document.getElementById("sales-nav-link");
   if (salesLink) salesLink.hidden = false;
+  injectAuditNav();
 }
 
 async function resolveRole(uid) {

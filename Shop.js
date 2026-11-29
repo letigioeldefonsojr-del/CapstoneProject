@@ -27,10 +27,10 @@ const CANCEL_REASONS = [
   "Changed my mind", "Ordered by mistake", "Found a better price elsewhere",
   "Delivery is taking too long", "Item no longer needed", "Other (please specify)"
 ];
-const ACTIVE_STATUSES = ["pending", "approved", "ready_for_pickup", "on_the_way"];
+const ACTIVE_STATUSES = ["pending", "approved", "preparing", "ready_for_pickup", "on_the_way"];
 const STATUS_LABELS = {
-  pending: "Pending", approved: "Approved", on_the_way: "On the way", ready_for_pickup: "Ready for pickup",
-  delivered: "Delivered", cancelled: "Cancelled", rejected: "Rejected", undelivered: "Undelivered"
+  pending: "Pending", approved: "Confirmed", preparing: "Preparing", on_the_way: "Out for delivery", ready_for_pickup: "Ready for pickup",
+  delivered: "Delivered", cancelled: "Cancelled", rejected: "Rejected", undelivered: "Delivery failed"
 };
 
 // ----------------------------- SMALL HELPERS -----------------------------
@@ -136,6 +136,36 @@ function itemStatus(p, flavorName) {
   }
   if (p.available === false || stockOf(p, null) === 0) return "unavailable";
   return "available";
+}
+
+// Retail and wholesale side by side, with the minimum, the price and the saving, so the buyer can see the
+// difference before choosing a quantity. The card that applies to the current quantity is highlighted.
+function pricingCards(p, v, qty) {
+  const unit = regularUnit(p, v);
+  const ws = wholesaleUnit(p, v);
+  if (unit == null) return "";
+  const parts = priceParts(p, v, qty);
+  const retailOn = parts.wsQty === 0;
+  const retail = `<div class="pcard ${retailOn ? "is-on" : ""}">
+      <span class="pcard__tag">Retail</span>
+      <strong class="pcard__price">${peso(unit)}<small> each</small></strong>
+      <span class="pcard__line">Buy any amount</span>
+      <span class="pcard__line">1 to ${WHOLESALE_MIN - 1} pcs</span>
+    </div>`;
+  if (ws == null) {
+    return `<div class="pcards pcards--one">${retail}<p class="pcards__note">This item is sold at the retail price only.</p></div>`;
+  }
+  const perPc = round2(unit - ws), pct = unit > 0 ? Math.round((perPc / unit) * 100) : 0;
+  const wholesale = `<div class="pcard pcard--ws ${retailOn ? "" : "is-on"}">
+      <span class="pcard__tag">Wholesale</span>
+      <strong class="pcard__price">${peso(ws)}<small> each</small></strong>
+      <span class="pcard__line">Minimum ${WHOLESALE_MIN} pcs</span>
+      <span class="pcard__save">Save ${peso(perPc)} per pc${pct > 0 ? ` (${pct}% off)` : ""}</span>
+    </div>`;
+  const set = Math.max(1, Math.ceil(qty / WHOLESALE_MIN)) * WHOLESALE_MIN;
+  return `<div class="pcards">${retail}${wholesale}</div>
+    <p class="pcards__note">Wholesale applies to every full set of ${WHOLESALE_MIN} pieces. Pieces left over are charged at the retail price.
+      ${parts.wsQty === 0 || qty % WHOLESALE_MIN !== 0 ? `<button type="button" class="link-btn" data-setqty="${set}">Set quantity to ${set} pcs</button>` : ""}</p>`;
 }
 
 function calcTable(parts, opts = {}) {
@@ -880,6 +910,7 @@ function openProduct(id) {
           <div class="qty"><button type="button" data-q="-1" aria-label="Less">−</button><input id="po-qty" type="number" min="1" max="${max}" value="${qty}" inputmode="numeric"><button type="button" data-q="1" aria-label="More">+</button></div>
           <span class="muted small">${stock != null ? `${stock} in stock` : "In stock"}</span>
         </div>
+        ${pricingCards(p, v, qty)}
         ${calcTable(parts)}
         <div class="po__total"><span>Total</span><strong>${peso(parts.total)}</strong></div>
       </div>
@@ -891,6 +922,8 @@ function openProduct(id) {
     if (f) { flavor = f.dataset.flavor; qty = 1; draw(); return; }
     const q = e.target.closest("[data-q]");
     if (q) { qty = Math.max(1, qty + Number(q.dataset.q)); draw(); return; }
+    const sq = e.target.closest("[data-setqty]");
+    if (sq) { qty = Math.max(1, Number(sq.dataset.setqty)); draw(); return; }
     if (e.target.closest("#po-add")) addToCart(p, flavor, qty).then((ok) => { if (ok) close(); });
   });
   modal.addEventListener("change", (e) => {
@@ -932,6 +965,15 @@ function cartLines() {
   });
 }
 
+// "Choose items -> Retail or wholesale -> Pickup or delivery -> Confirm". Shown on the cart and checkout pages.
+function flowBar(stage) {
+  const steps = ["Choose items & quantity", "Retail / wholesale price", "Pick-up or delivery", "Confirm order"];
+  return `<ol class="flow" aria-label="Ordering steps">${steps.map((s, i) => `<li class="${i < stage ? "is-done" : i === stage ? "is-now" : ""}">${i + 1}. ${esc(s)}</li>`).join("")}</ol>`;
+}
+
+// Stock is kept per branch: a pick-up order takes it from the chosen branch, a delivery from the delivering branch.
+const orderBranchName = (isPickup, quote) => (isPickup ? state.pickupBranch : (quote?.branchName || STORE_BRANCHES[0].name));
+
 async function renderCart() {
   if (!state.cartReady) app.innerHTML = `<p class="center muted">Loading your cart...</p>`;
   await prepareCart();
@@ -948,6 +990,8 @@ async function renderCart() {
   app.innerHTML = `
     <section class="cart">
       <h1>Your cart</h1>
+      ${flowBar(1)}
+      <p class="muted small">Retail price applies to any quantity. Every full set of ${WHOLESALE_MIN} pieces gets the wholesale price, where the item has one.</p>
       <div class="cart__list">
         ${lines.map((l) => `
           <article class="cartline ${l.status !== "available" ? "is-out" : ""}">
@@ -1024,6 +1068,7 @@ async function renderCheckout() {
   app.innerHTML = `
     <section class="checkout">
       <h1>Checkout</h1>
+      ${flowBar(isPickup || addr ? 3 : 2)}
       <div class="checkout__grid">
         <div>
           <div class="card">
@@ -1033,7 +1078,8 @@ async function renderCheckout() {
               <button type="button" class="${isPickup ? "is-on" : ""}" data-ful="pickup">Pick up in store</button>
             </div>
             ${isPickup ? `
-              <label class="field"><span>Pick-up branch</span><select id="co-branch">${STORE_BRANCHES.map((b) => `<option ${b.name === state.pickupBranch ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`
+              <label class="field"><span>Pick-up branch</span><select id="co-branch">${STORE_BRANCHES.map((b) => `<option ${b.name === state.pickupBranch ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>
+              <div id="co-avail" class="muted small">Checking what this branch has in stock...</div>`
             : `
               <div class="addr">
                 <div><strong>Deliver to</strong><p>${addr ? esc(addr.address) : "No address yet"}</p>
@@ -1041,6 +1087,15 @@ async function renderCheckout() {
                 <button type="button" class="btn btn--outline btn--sm" id="co-change">${addr ? "Change address" : "Choose address"}</button>
               </div>
               ${quote ? `<p class="muted small">Distance ${quote.distanceKm.toFixed(1)} km from ${esc(quote.branchName)}</p>` : addr?.lat != null ? `<p class="muted small">Fee to be confirmed by the store.</p>` : ""}`}
+          </div>
+          <div class="card">
+            <h2 class="section">Review your order</h2>
+            <ul class="review">
+              <li><span>How</span><strong>${isPickup ? "Store pick-up" : "Delivery"}</strong></li>
+              <li><span>${isPickup ? "Pick up at" : "Deliver to"}</span><strong>${isPickup ? esc(state.pickupBranch) : esc(addr ? addr.address : "No address yet")}</strong></li>
+              <li><span>Items</span><strong>${lines.length} product${lines.length === 1 ? "" : "s"}, ${lines.reduce((s, l) => s + l.qty, 0)} pcs</strong></li>
+              <li><span>Payment</span><strong>${isPickup ? "Pay in store on pick-up" : "Pay on delivery"}</strong></li>
+            </ul>
           </div>
           <div class="card">
             <h2 class="section">Items</h2>
@@ -1073,7 +1128,29 @@ async function renderCheckout() {
     }
     if (e.target.closest("#co-confirm")) placeOrder(lines, { isPickup, addr, quote, itemsSubtotal, fee });
   };
-  app.onchange = (e) => { if (e.target.id === "co-branch") state.pickupBranch = e.target.value; };
+  app.onchange = (e) => { if (e.target.id === "co-branch") { state.pickupBranch = e.target.value; renderCheckout(); } };
+  if (isPickup) checkBranchAvailability(lines);
+}
+
+// Tells the customer, before they confirm, whether the chosen branch has every item.
+async function checkBranchAvailability(lines) {
+  const box = $("#co-avail");
+  if (!box) return;
+  const branch = state.pickupBranch;
+  try {
+    const res = await storeCall("app_get_products", { ids: [...new Set(lines.map((l) => l.c.productId))], branch });
+    if (!$("#co-avail") || state.pickupBranch !== branch) return; // the page moved on
+    const byId = new Map((res.products || []).map(rowToProduct).map((p) => [p.id, p]));
+    const short = lines.filter((l) => {
+      const p = byId.get(l.c.productId);
+      const have = p ? stockOf(p, l.c.flavor ? findVariant(p, l.c.flavor) : null) : 0;
+      return have != null && have < l.qty;
+    });
+    box.className = short.length ? "avail-warn" : "avail-ok";
+    box.textContent = short.length
+      ? `This branch doesn't have enough of: ${short.map((l) => l.c.productName + (l.c.flavor ? " (" + l.c.flavor + ")" : "")).join(", ")}. Choose another branch or lower the quantity.`
+      : "This branch has everything in your order.";
+  } catch (e) { console.error("Availability check failed:", e); if ($("#co-avail")) $("#co-avail").textContent = ""; }
 }
 
 async function placeOrder(lines, { isPickup, addr, quote, fee }) {
@@ -1087,7 +1164,8 @@ async function placeOrder(lines, { isPickup, addr, quote, fee }) {
   const checkoutItems = lines.map((l) => ({ id: l.c.productId, variant: l.c.flavor || null, qty: l.qty }));
   try {
     // Fresh prices, right before the order is placed.
-    const fresh = await storeCall("app_get_products", { ids: [...new Set(checkoutItems.map((i) => i.id))] });
+    const branch = orderBranchName(isPickup, quote);
+    const fresh = await storeCall("app_get_products", { ids: [...new Set(checkoutItems.map((i) => i.id))], branch });
     const freshById = new Map((fresh.products || []).map(rowToProduct).map((p) => [p.id, p]));
     const priced = lines.map((l) => {
       const p = freshById.get(l.c.productId);
@@ -1096,7 +1174,7 @@ async function placeOrder(lines, { isPickup, addr, quote, fee }) {
       return { l, parts };
     });
 
-    await storeCall("app_apply_sale", { items: checkoutItems, ref: orderRef.id });
+    await storeCall("app_apply_sale", { items: checkoutItems, ref: orderRef.id, branch });
     stockTaken = true;
 
     const orderItems = priced.map(({ l, parts }) => {
@@ -1141,7 +1219,7 @@ async function placeOrder(lines, { isPickup, addr, quote, fee }) {
     const code = String(error.code || error.message || "");
     toast(
       error.code === "gone" ? `${error.name} is no longer available. Please update your cart.` :
-      /insufficient/i.test(code) ? "Some items don't have enough stock any more. Please check your cart." :
+      /insufficient/i.test(code) ? (isPickup ? `${state.pickupBranch} doesn't have enough of some items. Choose another branch or check your cart.` : "Some items don't have enough stock any more. Please check your cart.") :
       code === "too_many_orders" ? "Too many orders in a short time. Please try again later." :
       "Couldn't place your order. Please try again.", "error");
     if (route().name === "checkout") renderCheckout();
@@ -1193,8 +1271,8 @@ function orderItemHtml(i) {
   return `<div class="oitem">${head}${lines}${note}</div>`;
 }
 
-const STEPS_DELIVERY = ["pending", "approved", "on_the_way", "delivered"];
-const STEPS_PICKUP = ["pending", "approved", "ready_for_pickup", "delivered"];
+const STEPS_DELIVERY = ["pending", "approved", "preparing", "on_the_way", "delivered"];
+const STEPS_PICKUP = ["pending", "approved", "preparing", "ready_for_pickup", "delivered"];
 
 async function renderOrderDetails(id) {
   let o = allOrders().find((x) => x.id === id);
@@ -1213,7 +1291,7 @@ async function renderOrderDetails(id) {
   const pickup = o.fulfillmentType === "pickup";
   const steps = pickup ? STEPS_PICKUP : STEPS_DELIVERY;
   const off = ["cancelled", "rejected", "undelivered"].includes(o.status);
-  const idx = steps.indexOf(o.status);
+  const idx = steps.indexOf(o.status === "undelivered" ? "on_the_way" : o.status);
   app.innerHTML = `
     <section class="orderdetail">
       <a href="#/orders" class="backlink">← My orders</a>
@@ -1389,25 +1467,75 @@ document.addEventListener("submit", (e) => {
   const text = input.value.trim();
   if (text) { input.value = ""; sendChat(text); }
 });
+// ---- Speed ----
+// Common, fixed-answer questions are answered on the phone/computer straight away (no network, no AI wait).
+// Everything else goes to the assistant, with only the last few messages sent so the request stays small.
+// Response times are kept in window.__perf.chat so they can be shown against the response-time target.
+window.__perf = window.__perf || { chat: [] };
+const CHAT_HISTORY_LIMIT = 6;
+const CHAT_TIMEOUT_MS = 20000;
+const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+const LOCAL_ANSWERS = [
+  { test: (q) => /(how|where).*(place|make|do).*(order|buy)|how to order|how do i order/.test(q),
+    answer: () => `**To place an order**\n- Open a product, choose an option and a quantity, then tap **Add to cart**.\n- Open your cart, tick the items you want and tap **Checkout**.\n- Choose **Delivery** or **Pick up in store**, check the review, then **Confirm order**.\n- The store confirms it and you can follow every step under **My orders**.` },
+  { test: (q) => /wholesale/.test(q) && !/status/.test(q),
+    answer: () => `**Retail and wholesale**\n- **Retail** is the regular price. It applies to any quantity.\n- **Wholesale** is a lower price per piece for every full set of **${WHOLESALE_MIN} pieces** of the same item, where the item has a wholesale price.\n- Pieces left over after the full sets are charged at the retail price.\n- Open a product to see both prices side by side and how much you save.` },
+  { test: (q) => /branch|where.*(store|shop|located|find you)|location of (the )?store/.test(q),
+    answer: () => `**Our branches**\n${STORE_BRANCHES.map((b) => `- ${b.name}${b.delivery ? " (also delivers)" : ""}`).join("\n")}\nStock is kept separately for each branch, so choose the branch you want when you pick up.` },
+  { test: (q) => /cancel/.test(q) && /order/.test(q),
+    answer: () => `You can cancel an order yourself while it is still **Pending**. Open it under **My orders** and tap **Cancel order**. Once the store has confirmed it, please contact the store.` },
+  { test: (q) => /status/.test(q) || /what does.*(pending|confirmed|preparing)/.test(q),
+    answer: () => `**Order statuses**\n- **Pending**: the store has your order and will review it.\n- **Confirmed**: the store accepted it.\n- **Preparing**: your items are being prepared.\n- **Ready for pickup**: ready at your chosen branch (pick-up orders).\n- **Out for delivery**: a rider is on the way (delivery orders).\n- **Delivered** or **Picked up**: completed.\nCancelled, Rejected and Delivery failed show the reason.` },
+  { test: (q) => /(pick ?up|pickup|in store)/.test(q) && /(can|how|order)/.test(q),
+    answer: () => `Yes. At checkout choose **Pick up in store** and pick a branch. Pick-up is free and you pay in the store. We tell you when it is **Ready for pickup**.` }
+];
+function localAnswer(text) {
+  const q = norm(text);
+  if (q.length < 4) return null;
+  const hit = LOCAL_ANSWERS.find((a) => a.test(q));
+  return hit ? hit.answer() : null;
+}
+function warmChat() {
+  if (warmChat.done || !state.user) return;
+  warmChat.done = true;
+  state.user.getIdToken().catch(() => {});                       // get the sign-in token ready
+  fetch(CHAT_URL, { method: "OPTIONS" }).catch(() => {});        // wake the chat service
+}
+document.addEventListener("click", (e) => { if (e.target.closest?.('[data-chat="toggle"]')) warmChat(); });
+
 async function sendChat(text) {
   if (chat.busy || !state.user) return;
+  const started = performance.now();
   chat.messages.push({ role: "user", content: text });
+  const quick = localAnswer(text);
+  if (quick) {
+    chat.messages.push({ role: "assistant", content: quick });
+    window.__perf.chat.push({ q: text.slice(0, 40), ms: Math.round(performance.now() - started), via: "instant" });
+    renderChat();
+    return;
+  }
   chat.busy = true;
   renderChat();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 60000);
+  const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
   try {
+    const recent = chat.messages.slice(-CHAT_HISTORY_LIMIT).map((m) => ({ role: m.role, content: String(m.content).slice(0, 600) }));
+    while (recent.length && recent[0].role !== "user") recent.shift();
     const res = await fetch(CHAT_URL, {
       method: "POST", signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${await state.user.getIdToken()}` },
-      body: JSON.stringify({ messages: chat.messages.map((m) => ({ role: m.role, content: m.content })) })
+      body: JSON.stringify({ messages: recent })
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.ok || !data.reply) throw new Error(data?.error || `http_${res.status}`);
     chat.messages.push({ role: "assistant", content: data.reply });
+    window.__perf.chat.push({ q: text.slice(0, 40), ms: Math.round(performance.now() - started), via: "assistant" });
   } catch (error) {
     console.error("Chat failed:", error);
-    chat.messages.push({ role: "assistant", content: "Sorry, I couldn't answer right now. Please try again in a moment." });
+    chat.messages.push({ role: "assistant", content: error?.name === "AbortError"
+      ? "That is taking longer than usual. Please try again, or ask in a shorter way."
+      : "Sorry, I couldn't answer right now. Please try again in a moment." });
+    window.__perf.chat.push({ q: text.slice(0, 40), ms: Math.round(performance.now() - started), via: "failed" });
   } finally { clearTimeout(timer); chat.busy = false; renderChat(); }
 }
 

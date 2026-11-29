@@ -7,7 +7,7 @@ import {
 import { isProductInAlertState, getWorstAlertDetail } from "./StockAlerts.js";
 import { getClearedSet, loadReadStatus } from "./ReadStatus.js";
 import { setPreferences } from "./NotificationPreferences.js";
-import { getLatestProducts, getLatestProductTotal, getLatestNotifications } from "./Sidebar.js?v=20261029d";
+import { getLatestProducts, getLatestProductTotal, getLatestNotifications } from "./Sidebar.js?v=20261130a";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
 import { sendPromotionPush } from "./PromotionPush.js";
 import { confirmDialog } from "./ConfirmDialog.js";
@@ -20,7 +20,8 @@ document.addEventListener("sidebar:ready", (event) => {
   applyRoleVisibility(role);
   loadStats();
   loadRecentNotifications(user.uid);
-  loadBannerPanel();
+  // The promotions panel is below the numbers: load it when the browser is idle so the numbers appear first.
+  (window.requestIdleCallback || ((fn) => setTimeout(fn, 400)))(() => loadBannerPanel().then(() => perfMark("banner-panel")));
   wireBannerForm();
   wireNotificationSettings(user.uid, role, preferences);
 });
@@ -42,9 +43,21 @@ function applyRoleVisibility(role) {
   // Admin keeps the default markup already in Dashboard.html (Add Product).
 }
 
+// Timing evidence: window.__perf.dashboard lists how many milliseconds after the page started each part was ready.
+window.__perf = window.__perf || {};
+window.__perf.dashboard = window.__perf.dashboard || {};
+function perfMark(name) { window.__perf.dashboard[name] = Math.round(performance.now()); }
+
 function loadStats() {
+  // Show yesterday-style cached numbers at once, then replace them with the live ones.
+  try {
+    const cached = JSON.parse(sessionStorage.getItem("almares_orders_today") || "null");
+    const el = document.getElementById("stat-orders-value");
+    if (cached && cached.day === new Date().toDateString() && el && /^[—\-\s]*$/.test(el.textContent || "")) el.textContent = cached.count;
+  } catch (e) { /* no cache */ }
   loadProductStats();
   loadOrdersTodayStat();
+  perfMark("stats-requested");
 }
 
 function loadProductStats() {
@@ -128,9 +141,12 @@ async function loadOrdersTodayStat() {
       where(ORDER_DATE_FIELD, ">=", startOfToday),
       where(ORDER_DATE_FIELD, "<", startOfTomorrow)
     );
-    const snap = await getDocs(todaysOrders);
-
-    document.getElementById("stat-orders-value").textContent = snap.size;
+    // Only the number is needed, so ask the server to count instead of downloading every order.
+    const snap = await getCountFromServer(todaysOrders);
+    const count = snap.data().count;
+    document.getElementById("stat-orders-value").textContent = count;
+    try { sessionStorage.setItem("almares_orders_today", JSON.stringify({ day: startOfToday.toDateString(), count })); } catch (e) { /* fine */ }
+    perfMark("orders-today");
   } catch (error) {
     console.error("Couldn't load today's orders:", error);
     document.getElementById("stat-orders-value").textContent = "—";
