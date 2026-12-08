@@ -1212,7 +1212,7 @@ async function placeOrder(lines, { isPickup, addr, quote, fee }) {
     const name = displayNameOf(user, state.profile);
     const doc_ = {
       userId: user.uid, customerName: name, customerAddress: isPickup ? "" : addr.address,
-      items: orderItems, itemCount: orderItems.length, itemsSubtotal, deliveryFee: isPickup ? 0 : fee,
+      items: orderItems, itemCount: orderItems.length, itemsSubtotal, deliveryFee: isPickup ? 0 : 1,
       fulfillmentType: isPickup ? "pickup" : "delivery",
       ...(isPickup ? { pickupBranch: state.pickupBranch }
         : quote ? { deliveryDistanceKm: quote.distanceKm, deliveryBranch: quote.branchName } : { deliveryFeeUnresolved: true }),
