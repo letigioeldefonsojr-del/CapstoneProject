@@ -5,7 +5,7 @@ import {
   collection, query, where, getDocs, Timestamp
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import * as SB from "./SupabaseStore.js?v=20261130a";
+import * as SB from "./SupabaseStore.js?v=20261208a";
 
 const THIS_YEAR = () => new Date().getFullYear();
 function periodOptions() {

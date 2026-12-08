@@ -1,8 +1,8 @@
 // branchstock — Admin tool on the Inventory page: see stock per branch, recount one branch, move stock between branches.
 // It builds its own window, so the Inventory page only has to load this file.
 
-import * as SB from "./SupabaseStore.js?v=20261130a";
-import { BRANCHES, branchLabel } from "./Branch.js?v=20261130a";
+import * as SB from "./SupabaseStore.js?v=20261208a";
+import { BRANCHES, branchLabel } from "./Branch.js?v=20261208a";
 import { confirmDialog } from "./ConfirmDialog.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -33,7 +33,6 @@ function build() {
       </div>
       <div class="modal__body bs-body">
         <div id="bs-overview" class="bs-overview"></div>
-        <div id="bs-check" class="bs-check"></div>
         <h4 class="bs-h">Find a product</h4>
         <input type="search" id="bs-search" class="bs-search" placeholder="Search a product name or barcode" autocomplete="off">
         <div id="bs-results" class="bs-results"></div>
@@ -65,9 +64,6 @@ async function loadOverview() {
     box.innerHTML = `<table class="audit-table"><thead><tr><th>Branch</th><th>Products stocked</th><th>Units</th><th>Out of stock</th><th>Low stock</th></tr></thead><tbody>${
       data.branches.map((b) => `<tr><td>${esc(b.name)}</td><td>${b.products_stocked}</td><td>${b.units}</td><td>${b.out_of_stock}</td><td>${b.low_stock}</td></tr>`).join("")
     }</tbody></table>`;
-    overlay.querySelector("#bs-check").innerHTML = data.mismatchCount
-      ? `<p class="bs-warn">${data.mismatchCount} product count${data.mismatchCount === 1 ? "" : "s"} where the all-branch total differs from the sum of the branches. Recount them below.</p>`
-      : `<p class="bs-ok">Check passed: every product's total equals the sum of its three branches.</p>`;
   } catch (error) {
     console.error(error);
     box.innerHTML = `<p class="forecast-loading">Couldn't load branch totals. Run the branch SQL and redeploy the stock server first.</p>`;

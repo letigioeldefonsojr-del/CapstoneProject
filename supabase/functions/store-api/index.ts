@@ -82,6 +82,87 @@ async function lookupRole(uid: string, idToken: string): Promise<Verdict> {
   return { role: "employee", branch: fsString(f, "branchId"), name: fsString(f, "firstName") ?? fsString(f, "name") };
 }
 
+// ---- Order prices, worked out here (the shop never gets to set its own price) ----
+// Same rules as the shop and the app: the regular price (less an active discount), and the wholesale price
+// for every full set of 6 pieces. The result is saved with the order's stock record, and the admin site checks
+// the order against it before an order can be confirmed.
+const WHOLESALE_SET = 6;
+const PRICE_TOLERANCE = 0.5; // pesos of rounding slack for a whole order
+const MAX_PENDING_ORDERS = 3; // unconfirmed orders one customer may have at a time
+const DELIVERY_ORIGIN = { lat: 13.81429633377636, lng: 121.06634036922742 }; // the delivering branch (Balete)
+const SERVICE_AREA = { minLat: 13.60, maxLat: 13.90, minLng: 120.90, maxLng: 121.20 };
+
+const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+const moneyOf = (v: unknown): number => {
+  if (v === null || v === undefined || v === "") return NaN;
+  if (typeof v === "number") return v;
+  const n = parseFloat(String(v).replace(/[^\d.\-]/g, ""));
+  return Number.isFinite(n) ? n : NaN;
+};
+const millisOf = (v: any): number | null => {
+  if (v == null) return null;
+  if (typeof v === "number") return v > 1e12 ? v : v * 1000;
+  if (typeof v === "string") { const t = Date.parse(v); return Number.isNaN(t) ? null : t; }
+  if (typeof v.seconds === "number") return v.seconds * 1000;
+  if (typeof v._seconds === "number") return v._seconds * 1000;
+  return null;
+};
+function discountIsOn(extra: any, now = Date.now()): boolean {
+  if (!(Number(extra?.discountPercent) > 0)) return false;
+  const start = millisOf(extra?.discountStart), end = millisOf(extra?.discountEnd);
+  return !(start != null && start > now) && !(end != null && end < now);
+}
+// One order line: { total } in pesos, or null when the product has no usable price.
+function priceLine(row: any, variantName: string | null, qty: number, now = Date.now()): { unit: number; total: number } | null {
+  const variants: any[] = Array.isArray(row.flavors) ? row.flavors.filter((v: any) => v && typeof v === "object") : [];
+  const variant = variantName ? variants.find((v) => (v.name || v.flavor || v.label) === variantName) : null;
+  if (variantName && !variant) return null;
+  if (!variantName && variants.length > 0) return null; // a product with options must be bought with an option
+  const base = moneyOf(variant ? variant.price : row.price);
+  if (!Number.isFinite(base) || base < 0) return null;
+  const unit = discountIsOn(row.extra, now) ? r2(base * (100 - Number(row.extra.discountPercent)) / 100) : base;
+  const wsRaw = variant ? moneyOf((row.variant_prices ?? {})[variant.name || variant.flavor || variant.label]) : moneyOf(row.wholesale_price);
+  const ws = Number.isFinite(wsRaw) && wsRaw > 0 ? wsRaw : null;
+  const groups = ws != null && qty >= WHOLESALE_SET ? Math.floor(qty / WHOLESALE_SET) : 0;
+  const wsQty = groups * WHOLESALE_SET;
+  return { unit, total: r2(wsQty * (ws ?? 0) + (qty - wsQty) * unit) };
+}
+function metersBetween(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000, rad = (d: number) => d * Math.PI / 180;
+  const a = Math.sin(rad(lat2 - lat1) / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lng2 - lng1) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+const feeForDistanceKm = (km: number) => (km <= 2 ? 15 : km <= 5 ? 30 : km <= 10 ? 60 : 100);
+// Delivery fee from the delivery pin, or null when there is no usable pin (then the store sets the fee).
+function deliveryFeeFor(lat: unknown, lng: unknown): { fee: number; km: number } | null {
+  const la = Number(lat), lo = Number(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(lo)) return null;
+  if (la < SERVICE_AREA.minLat || la > SERVICE_AREA.maxLat || lo < SERVICE_AREA.minLng || lo > SERVICE_AREA.maxLng) return null;
+  const km = metersBetween(DELIVERY_ORIGIN.lat, DELIVERY_ORIGIN.lng, la, lo) / 1000;
+  return { fee: feeForDistanceKm(km), km };
+}
+// How many unconfirmed (pending) orders this customer has right now. Asks Firestore with the customer's OWN
+// token, so Firestore's rules decide what is visible. null = couldn't ask (then the other limits still apply).
+async function pendingOrderCount(uid: string, idToken: string): Promise<number | null> {
+  try {
+    const res = await fetch(`https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents:runQuery`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${idToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ structuredQuery: {
+        from: [{ collectionId: "orders" }],
+        where: { compositeFilter: { op: "AND", filters: [
+          { fieldFilter: { field: { fieldPath: "userId" }, op: "EQUAL", value: { stringValue: uid } } },
+          { fieldFilter: { field: { fieldPath: "status" }, op: "EQUAL", value: { stringValue: "pending" } } },
+        ] } },
+        limit: MAX_PENDING_ORDERS + 2,
+      } }),
+    });
+    if (res.status !== 200) return null;
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows.filter((r: any) => r?.document).length : null;
+  } catch { return null; }
+}
+
 let bestSellersCache: { at: number; ids: string[] } | null = null;
 const ROLE_RECHECK_MS = 10 * 60 * 1000; // saved roles (and branches) are re-checked against Firebase every 10 minutes
 
@@ -481,17 +562,45 @@ Deno.serve(async (req) => {
             const { count } = await admin.from("applied_sales").select("ref", { count: "exact", head: true })
               .like("ref", `items:app:${uid}:%`).gte("at", since);
             if ((count ?? 0) >= 20) return json({ error: "too_many_orders" }, 429);
+            // ...and only a few orders may wait for the store's confirmation at the same time, so one account
+            // can't fill the admin's list (or hold stock) with orders it never intends to collect.
+            const waiting = await pendingOrderCount(uid, token);
+            if (waiting !== null && waiting >= MAX_PENDING_ORDERS) {
+              return json({ error: "too_many_pending", limit: MAX_PENDING_ORDERS }, 429);
+            }
           }
+          // The price of this order, worked out from the price list (not from what the device says).
+          const ids = [...new Set(clean.map((c) => c.id))];
+          const { data: priceRows, error: priceErr } = await admin.from("products").select("*").in("id", ids);
+          if (priceErr) return json({ error: priceErr.message }, 400);
+          const priced = await withWholesale(priceRows ?? []);
+          const byId = new Map<string, any>(priced.map((r: any) => [r.id, r] as [string, any]));
+          let subtotal = 0;
+          const lines: any[] = [];
+          for (const c of clean) {
+            const row = byId.get(c.id);
+            const pl = row ? priceLine(row, c.variant ? String(c.variant) : null, c.qty) : null;
+            if (!pl) return json({ error: "unknown_product", id: c.id }, 400);
+            subtotal += pl.total;
+            lines.push({ id: c.id, variant: c.variant ?? null, qty: c.qty, total: pl.total });
+          }
+          subtotal = r2(subtotal);
+          const pickup = String(body.fulfillment ?? "") === "pickup";
+          const fee = pickup ? { fee: 0, km: 0 } : deliveryFeeFor(body.lat, body.lng);
           const { data, error } = await admin.rpc("apply_sale", { items: clean, sale_ref: key, p_branch: forBranch.id });
           if (error) return json({ error: error.message, branch: forBranch.id }, 409);
           // remember what was taken (and from which branch), so only that exact amount can be given back
           await admin.from("applied_sales").upsert({ ref: `items:${key}`, r: clean });
+          // ...and what it cost, so the admin site can check the order it later receives against it
+          await admin.from("applied_sales").upsert({ ref: `quote:${key}`, r: {
+            subtotal, fee: fee ? fee.fee : null, km: fee ? r2(fee.km) : null, total: fee ? r2(subtotal + fee.fee) : null,
+            fulfillment: pickup ? "pickup" : "delivery", lines } }, { ignoreDuplicates: true });
           if (!seen) {
             await audit({ uid, email: callerEmail, name: null, role: "customer" }, forBranch.id,
               [{ action: "stock.order", entity: "order", entity_id: ref, ref,
                  summary: `Order ${ref.slice(0, 6)}: ${clean.length} item line(s) taken from ${forBranch.id}`, detail: { items: clean } }]);
           }
-          return json({ ok: true, updated: data, branch: forBranch.id });
+          return json({ ok: true, updated: data, branch: forBranch.id, quote: { subtotal, fee: fee ? fee.fee : null } });
         }
         // Give back what app_apply_sale took for this ref (once). body: { ref }
         case "app_restock": {
@@ -584,6 +693,44 @@ Deno.serve(async (req) => {
         await audit(actor, firstBranch(rec.r), [{ action: "stock.order_returned", entity: "order", entity_id: ref, ref,
           summary: `Order ${ref.slice(0, 6)} rejected: items put back in stock`, detail: { items: rec.r } }]);
         return json({ ok: true, updated: data });
+      }
+      // Admin checks an online order BEFORE confirming it: do its prices and delivery fee match what the server
+      // worked out when the stock was taken?  body: { userId, orderId, itemsSubtotal, deliveryFee, total,
+      // fulfillmentType, deliveryLat?, deliveryLng? }
+      // status: verified | mismatch | no_stock_record (nothing was ever taken from stock for it) | legacy (placed before this check existed)
+      case "verify_order": {
+        if (role !== "admin") return json({ error: "admin_only" }, 403);
+        const userId = String(body.userId ?? "").trim();
+        const orderId = String(body.orderId ?? "").trim();
+        if (!userId || !orderId || userId.length > 128 || orderId.length > 100) return json({ error: "bad_request" }, 400);
+        const key = `app:${userId}:${orderId}`;
+        const [{ data: items }, { data: quote }] = await Promise.all([
+          admin.from("applied_sales").select("ref").eq("ref", `items:${key}`).maybeSingle(),
+          admin.from("applied_sales").select("r").eq("ref", `quote:${key}`).maybeSingle(),
+        ]);
+        if (!items) return json({ ok: true, status: "no_stock_record" });
+        if (!quote?.r) return json({ ok: true, status: "legacy" });
+        const q = quote.r as any;
+        const claimed = { subtotal: Number(body.itemsSubtotal), fee: Number(body.deliveryFee), total: Number(body.total) };
+        const problems: string[] = [];
+        if (!Number.isFinite(claimed.subtotal) || Math.abs(claimed.subtotal - Number(q.subtotal)) > PRICE_TOLERANCE) problems.push("items");
+        let expectedFee: number | null = q.fulfillment === "pickup" ? 0 : (q.fee ?? null);
+        // the pin saved on the order itself must give the same fee too
+        if (String(body.fulfillmentType) !== "pickup" && body.deliveryLat != null) {
+          const own = deliveryFeeFor(body.deliveryLat, body.deliveryLng);
+          if (own) expectedFee = expectedFee === null ? own.fee : Math.max(expectedFee, own.fee);
+        }
+        if (String(body.fulfillmentType) === "pickup") expectedFee = 0;
+        if (expectedFee !== null && (!Number.isFinite(claimed.fee) || Math.abs(claimed.fee - expectedFee) > 0.005)) problems.push("delivery_fee");
+        const expectedTotal = expectedFee === null ? null : r2(Number(q.subtotal) + expectedFee);
+        if (expectedTotal !== null && (!Number.isFinite(claimed.total) || Math.abs(claimed.total - expectedTotal) > PRICE_TOLERANCE)) problems.push("total");
+        if (problems.length) {
+          await audit(actor, null, [{ action: "order.price_mismatch", entity: "order", entity_id: orderId, ref: orderId,
+            summary: `Order ${orderId.slice(0, 6)} does not match the price list (${problems.join(", ")})`,
+            detail: { claimed, expected: { subtotal: q.subtotal, fee: expectedFee, total: expectedTotal }, problems } }]);
+        }
+        return json({ ok: true, status: problems.length ? "mismatch" : "verified", problems,
+          expected: { subtotal: q.subtotal, fee: expectedFee, total: expectedTotal }, claimed });
       }
       // Admin only, one-time: copy old Firebase sales history into Supabase. Safe to repeat:
       // anything already there is skipped, nothing is overwritten or deleted.

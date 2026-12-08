@@ -9,9 +9,9 @@ import {
   collection, onSnapshot, doc, setDoc, getDoc, getDocs, getCountFromServer, query, where, limit, orderBy, updateDoc, deleteDoc, deleteField, Timestamp, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { confirmDialog } from "./ConfirmDialog.js";
-import { logAudit, setAuditActorName } from "./Audit.js?v=20261130a";
-import { setStaffBranch } from "./SupabaseStore.js?v=20261130a";
-import { BRANCHES, MAIN_BRANCH } from "./Branch.js?v=20261130a";
+import { logAudit, setAuditActorName } from "./Audit.js?v=20261208a";
+import { setStaffBranch } from "./SupabaseStore.js?v=20261208a";
+import { BRANCHES, MAIN_BRANCH } from "./Branch.js?v=20261208a";
 import { listLocks, unlockAccount } from "./LoginAttempts.js?v=20261030d";
 import { guardCall } from "./LoginGuard.js?v=20261030d";
 import { generateUniqueUsername, isUsernameTaken } from "./UsernameGenerator.js?v=20261030d";

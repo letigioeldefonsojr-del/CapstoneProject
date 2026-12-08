@@ -5,8 +5,8 @@ import { onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/
 import { doc, getDoc, collection, query, where, orderBy, limit, onSnapshot, getCountFromServer, Timestamp, enableNetwork, disableNetwork } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { getWorstAlertDetail } from "./StockAlerts.js";
 import { SUPABASE_ENABLED } from "./SupabaseConfig.js";
-import { stockSummary, listNotifications, listBranches } from "./SupabaseStore.js?v=20261130a";
-import { BRANCHES, activeBranchId, branchLabel, chooseBranch, rememberBranchInfo, savedBranchInfo } from "./Branch.js?v=20261130a";
+import { stockSummary, listNotifications, listBranches } from "./SupabaseStore.js?v=20261208a";
+import { BRANCHES, activeBranchId, branchLabel, chooseBranch, rememberBranchInfo, savedBranchInfo } from "./Branch.js?v=20261208a";
 import { getPreferences } from "./NotificationPreferences.js";
 import { getReadSet, getClearedSet, loadReadStatus } from "./ReadStatus.js";
 import { promptDeleteAccount } from "./DeleteAccount.js?v=20261109b";

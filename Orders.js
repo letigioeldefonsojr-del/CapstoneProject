@@ -5,11 +5,13 @@ import {
   collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, query, where, Timestamp, serverTimestamp, runTransaction
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 import { confirmDialog } from "./ConfirmDialog.js";
-import { addAudit, setAuditActorName } from "./Audit.js?v=20261130a";
+import { addAudit, setAuditActorName } from "./Audit.js?v=20261208a";
 import { renderPager, pageSlice, clampPage } from "./Pager.js?v=20261030a";
-import { restockOrder, restockUndelivered } from "./SupabaseStore.js?v=20261130a";
+import { restockOrder, restockUndelivered, verifyOrder } from "./SupabaseStore.js?v=20261208a";
 
 const ORDERS_COLLECTION = "orders";
+// An order the store has not confirmed within this time is cancelled automatically (and its stock given back).
+const AUTO_CANCEL_HOURS = 24;
 
 const NOTIFICATION_WORKER_URL = "https://onesignal-notify.eldefonsojrletigio.workers.dev";
 
@@ -142,6 +144,7 @@ function scheduleMerge() {
     allOrders = [...byId.values()].sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
     updateCounts();
     render();
+    sweepStaleOrders();
     document.dispatchEvent(new Event("orders:changed")); // lets the sidebar badge refresh its count
   }, 60);
 }
@@ -909,7 +912,70 @@ const auditBase = (order, action, from, to, summary, extra) => ({
   ...(extra || {})
 });
 
+// ---- Fake or stale orders ----
+// 1) Before an order can be confirmed, the server re-prices it. An order whose amounts don't match the price list,
+//    or one that never took anything from stock, cannot be confirmed (it can still be rejected).
+// 2) An order nobody confirmed within AUTO_CANCEL_HOURS is cancelled automatically and its stock is put back.
+const pesos = (n) => `\u20b1${Number(n || 0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+// true = fine to confirm.
+async function passesPriceCheck(order) {
+  let result;
+  try {
+    result = await verifyOrder(order);
+  } catch (error) {
+    console.error("Price check unavailable:", error);
+    return confirmDialog(
+      "The price check could not be completed right now. Confirm this order without it?",
+      { title: "Price check unavailable", confirmLabel: "Confirm anyway" }
+    );
+  }
+  if (result.status === "mismatch") {
+    const e = result.expected || {}, c = result.claimed || {};
+    await confirmDialog(
+      `This order's amounts do not match the store's price list, so it can't be confirmed.\n\n` +
+      `Order says: items ${pesos(c.subtotal)} + delivery ${pesos(c.fee)} = ${pesos(c.total)}\n` +
+      `Price list: items ${pesos(e.subtotal)} + delivery ${pesos(e.fee)} = ${e.total == null ? "to be set" : pesos(e.total)}\n\n` +
+      `Please reject it.`,
+      { title: "Prices don't match", confirmLabel: "OK" }
+    );
+    return false;
+  }
+  if (result.status === "no_stock_record") {
+    await confirmDialog(
+      "This order never took any items from stock, so it did not come through the shop or app normally. It can't be confirmed. Please reject it.",
+      { title: "Order not valid", confirmLabel: "OK" }
+    );
+    return false;
+  }
+  return true; // verified, or placed before this check existed
+}
+
+const sweeping = new Set();
+async function sweepStaleOrders() {
+  if (currentRole !== "admin" || currentIsDriver) return;
+  const cutoff = Date.now() - AUTO_CANCEL_HOURS * 3600000;
+  const stale = allOrders.filter((o) => o.status === "pending" && (o.createdAt?.toMillis?.() || Infinity) < cutoff && !sweeping.has(o.id));
+  for (const order of stale) {
+    sweeping.add(order.id); // once per page load, even if it fails
+    const reason = `Not confirmed by the store within ${AUTO_CANCEL_HOURS} hours (cancelled automatically)`;
+    try {
+      await transitionOrder(order, ["pending"], () => ({ status: "cancelled", cancelReason: reason, autoCancelled: true }),
+        (cur) => auditBase(order, "order.auto_cancelled", cur.status, "cancelled", reason));
+    } catch (error) {
+      if (!(error instanceof StaleOrderError)) console.error("Couldn't auto-cancel an order:", error);
+      continue;
+    }
+    if (order.userId) {
+      try { await restockOrder(order.userId, order.id); }
+      catch (error) { if (error.code !== "nothing_to_restock") console.error("Couldn't return the stock of an auto-cancelled order:", error); }
+    }
+    sendOrderNotification(order, "Order Cancelled", `Your order #${shortOrderId(order.id)} was cancelled because it was not confirmed within ${AUTO_CANCEL_HOURS} hours.`);
+  }
+}
+
 async function handleApprove(order) {
+  if (!(await passesPriceCheck(order))) return;
   const confirmed = await confirmDialog(
     `Confirm order #${shortOrderId(order.id)} from ${order.customerName || "this customer"}?`,
     { title: "Confirm order?", confirmLabel: "Confirm" }

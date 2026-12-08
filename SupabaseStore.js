@@ -2,7 +2,7 @@
 
 import { auth } from "./firebase-config.js";
 import { SUPABASE_URL, SUPABASE_KEY } from "./SupabaseConfig.js";
-import { branchParam } from "./Branch.js?v=20261130a";
+import { branchParam } from "./Branch.js?v=20261208a";
 
 const money = (n) => (n === null || n === undefined || Number.isNaN(Number(n)) ? null : `₱${Number(n).toFixed(2)}`);
 
@@ -105,6 +105,17 @@ export async function restock(lines, branch) {
 
 export async function restockOrder(userId, ref) {
   return await call("restock_order", { userId, ref });
+}
+
+// Admin: does this online order match the prices the server worked out when its stock was taken?
+// -> { status: "verified" | "mismatch" | "no_stock_record" | "legacy", expected, claimed, problems }
+export async function verifyOrder(order) {
+  return await call("verify_order", {
+    userId: order.userId, orderId: order.id,
+    itemsSubtotal: order.itemsSubtotal, deliveryFee: order.deliveryFee, total: order.total,
+    fulfillmentType: order.fulfillmentType || "delivery",
+    ...(order.deliveryLat != null ? { deliveryLat: order.deliveryLat, deliveryLng: order.deliveryLng } : {})
+  });
 }
 
 export async function restockUndelivered(userId, ref) {

@@ -3,7 +3,7 @@
 import { getWorstAlertDetail } from "./StockAlerts.js";
 import { getReadSet, markRead, markAllRead, getClearedSet, markAllCleared, loadReadStatus } from "./ReadStatus.js";
 import { confirmDialog } from "./ConfirmDialog.js";
-import { getLatestProducts, getLatestNotifications } from "./Sidebar.js?v=20261130a";
+import { getLatestProducts, getLatestNotifications } from "./Sidebar.js?v=20261208a";
 
 const PRODUCT_NAME_FIELD = "name";
 

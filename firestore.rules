@@ -29,6 +29,27 @@ service cloud.firestore {
       return isSignedIn() &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
+    // The money on a new order. Ranges use the same fee tiers as the app: up to 2 km 15, up to 5 km 30,
+    // up to 10 km 60, farther 100. (The server also re-prices every order before the store can confirm it.)
+    function feeMatchesDistance(o) {
+      return o.get('deliveryDistanceKm', -1) is number && o.deliveryDistanceKm >= 0 &&
+        ((o.deliveryDistanceKm <= 2 && o.deliveryFee == 15) ||
+         (o.deliveryDistanceKm > 2 && o.deliveryDistanceKm <= 5 && o.deliveryFee == 30) ||
+         (o.deliveryDistanceKm > 5 && o.deliveryDistanceKm <= 10 && o.deliveryFee == 60) ||
+         (o.deliveryDistanceKm > 10 && o.deliveryFee == 100));
+    }
+    function validNewOrder(o) {
+      return o.keys().hasAll(['items', 'itemsSubtotal', 'deliveryFee', 'total', 'fulfillmentType']) &&
+        o.items is list && o.items.size() >= 1 && o.items.size() <= 60 &&
+        o.itemsSubtotal is number && o.itemsSubtotal > 0 && o.itemsSubtotal < 10000000 &&
+        o.deliveryFee is number && o.total is number &&
+        o.total - o.itemsSubtotal - o.deliveryFee < 0.01 &&
+        o.itemsSubtotal + o.deliveryFee - o.total < 0.01 &&
+        ((o.fulfillmentType == 'pickup' && o.deliveryFee == 0) ||
+         (o.fulfillmentType == 'delivery' &&
+          ((o.get('deliveryFeeUnresolved', false) == true && o.deliveryFee == 0) ||
+           feeMatchesDistance(o))));
+    }
     // Customers: owner can fully read/write their own profile. NOT public any
     // more: the mobile app asks the server (Supabase "login-guard" function) for
     // the email behind a mobile number before sign-in, instead of reading this
@@ -106,8 +127,10 @@ service cloud.firestore {
     match /products/{productId} {
       allow read: if isSignedIn();
       allow create, delete: if isAdmin();
+      // Stock numbers are changed by approved staff only. A customer (or rider) account can no longer
+      // write stockCount, availability or flavors; the shop and app take stock through the store server.
       allow update: if isAdmin() ||
-        (isSignedIn() &&
+        (isEmployee() &&
          request.resource.data.diff(resource.data).affectedKeys()
            .hasOnly(['stockCount', 'available', 'flavors', 'barcode', 'barcodes']));
     }
@@ -119,8 +142,11 @@ service cloud.firestore {
       allow read: if isSignedIn() &&
         (isEmployee() || isAdmin() || isDriver() || resource.data.userId == request.auth.uid);
       // A new order always starts as pending; only staff move it on from there.
+      // The amounts are checked too: the delivery fee has to be one of the store's fee tiers for the
+      // distance on the order (pick-up is free), and the total has to be exactly items + delivery fee.
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid &&
-        request.resource.data.status == 'pending';
+        request.resource.data.status == 'pending' &&
+        validNewOrder(request.resource.data);
       // Admins approve or reject pending orders and nothing else. Regular
       // employees are view-only. Drivers get the narrow delivery-step clause
       // below. Customers can still update their own orders (cancel, rate).
@@ -131,6 +157,13 @@ service cloud.firestore {
           request.resource.data.get('rejectReason', '').size() <= 200 &&
           resource.data.status == 'pending' &&
           request.resource.data.status in ['approved', 'rejected']) ||
+         // An order nobody confirmed in time is cancelled by the system (an admin's page does it).
+         (isAdmin() &&
+          resource.data.status == 'pending' &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelReason', 'autoCancelled']) &&
+          request.resource.data.get('cancelReason', '') is string &&
+          request.resource.data.get('cancelReason', '').size() <= 200) ||
          // Confirmed -> Preparing (admin, delivery or pickup).
          (isAdmin() &&
           resource.data.status == 'approved' &&

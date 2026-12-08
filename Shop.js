@@ -8,7 +8,7 @@ import {
   doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, orderBy, limit,
   getDocs, runTransaction, serverTimestamp, Timestamp, increment
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
-import { rowToProduct } from "./SupabaseStore.js?v=20261029c";
+import { rowToProduct } from "./SupabaseStore.js?v=20261208a";
 import { SUPABASE_URL, SUPABASE_KEY } from "./SupabaseConfig.js";
 import { guardCall } from "./LoginGuard.js?v=20261030d";
 
@@ -365,11 +365,29 @@ function startUserListeners(user) {
     query(collection(db, "orders"), where("userId", "==", user.uid), where("status", "in", ACTIVE_STATUSES)),
     (snap) => {
       state.orders = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      sweepMyStaleOrders();
       if (["orders", "order"].includes(route().name)) render();
     },
     (e) => console.error("Orders listener failed:", e)
   );
   loadHistory();
+}
+
+// An order the store has not confirmed within a day is cancelled and its stock given back (the store's own page
+// does the same for everyone's orders; this covers the customer's own when they open the shop).
+const AUTO_CANCEL_HOURS = 24;
+const sweptOrders = new Set();
+async function sweepMyStaleOrders() {
+  const cutoff = Date.now() - AUTO_CANCEL_HOURS * 3600000;
+  for (const o of state.orders) {
+    const made = o.createdAt?.toMillis?.();
+    if (o.status !== "pending" || !made || made >= cutoff || sweptOrders.has(o.id)) continue;
+    sweptOrders.add(o.id);
+    try {
+      await updateDoc(doc(db, "orders", o.id), { status: "cancelled", cancelReason: `Not confirmed by the store within ${AUTO_CANCEL_HOURS} hours (cancelled automatically)` });
+      storeCall("app_restock", { ref: o.id }).catch((e) => console.error("Restock failed:", e));
+    } catch (e) { console.error("Couldn't cancel a stale order:", e); }
+  }
 }
 
 function loadHistory() {
@@ -1174,7 +1192,11 @@ async function placeOrder(lines, { isPickup, addr, quote, fee }) {
       return { l, parts };
     });
 
-    await storeCall("app_apply_sale", { items: checkoutItems, ref: orderRef.id, branch });
+    await storeCall("app_apply_sale", {
+      items: checkoutItems, ref: orderRef.id, branch,
+      fulfillment: isPickup ? "pickup" : "delivery",
+      ...(!isPickup && addr?.lat != null ? { lat: addr.lat, lng: addr.lng } : {})
+    });
     stockTaken = true;
 
     const orderItems = priced.map(({ l, parts }) => {
@@ -1221,6 +1243,7 @@ async function placeOrder(lines, { isPickup, addr, quote, fee }) {
       error.code === "gone" ? `${error.name} is no longer available. Please update your cart.` :
       /insufficient/i.test(code) ? (isPickup ? `${state.pickupBranch} doesn't have enough of some items. Choose another branch or check your cart.` : "Some items don't have enough stock any more. Please check your cart.") :
       code === "too_many_orders" ? "Too many orders in a short time. Please try again later." :
+      code === "too_many_pending" ? "You already have several orders waiting for the store to confirm. Please wait for them to be confirmed or cancel one first." :
       "Couldn't place your order. Please try again.", "error");
     if (route().name === "checkout") renderCheckout();
   }
@@ -1503,9 +1526,22 @@ function warmChat() {
 }
 document.addEventListener("click", (e) => { if (e.target.closest?.('[data-chat="toggle"]')) warmChat(); });
 
+// Slow down floods from this page too (the chat service has its own per-person and per-address limits).
+const CHAT_MAX_PER_MINUTE = 10;
+const chatSentAt = [];
+const TOO_FAST = "You're sending messages too quickly. Please wait a moment and try again.";
+
 async function sendChat(text) {
   if (chat.busy || !state.user) return;
   const started = performance.now();
+  const nowMs = Date.now();
+  while (chatSentAt.length && nowMs - chatSentAt[0] > 60000) chatSentAt.shift();
+  if (chatSentAt.length >= CHAT_MAX_PER_MINUTE) {
+    chat.messages.push({ role: "user", content: text }, { role: "assistant", content: TOO_FAST });
+    renderChat();
+    return;
+  }
+  chatSentAt.push(nowMs);
   chat.messages.push({ role: "user", content: text });
   const quick = localAnswer(text);
   if (quick) {
@@ -1527,6 +1563,12 @@ async function sendChat(text) {
       body: JSON.stringify({ messages: recent })
     });
     const data = await res.json().catch(() => null);
+    if (res.status === 429) {
+      // the chat service refused: too many requests from this person or address
+      chat.messages.push({ role: "assistant", content: data?.message || TOO_FAST });
+      window.__perf.chat.push({ q: text.slice(0, 40), ms: Math.round(performance.now() - started), via: "rate-limited" });
+      return;
+    }
     if (!res.ok || !data?.ok || !data.reply) throw new Error(data?.error || `http_${res.status}`);
     chat.messages.push({ role: "assistant", content: data.reply });
     window.__perf.chat.push({ q: text.slice(0, 40), ms: Math.round(performance.now() - started), via: "assistant" });
